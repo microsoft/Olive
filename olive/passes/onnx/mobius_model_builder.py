@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 from pathlib import Path
@@ -152,6 +153,16 @@ class MobiusBuilder(Pass):
                     "These affect graph construction, unlike genai_config runtime overrides."
                 ),
             ),
+            "mobius_flags": PassConfigParam(
+                type_=dict[str, bool],
+                required=False,
+                default_value=None,
+                description=(
+                    "Optional Mobius feature-flag overrides (mobius.flags) applied only while building, e.g. "
+                    "{'cuda_fused_deltanet': true}. Unknown names are rejected by the installed Mobius. "
+                    "Requires a Mobius version exporting override_flags."
+                ),
+            ),
             "genai_config": PassConfigParam(
                 type_=dict,
                 required=False,
@@ -242,17 +253,23 @@ class MobiusBuilder(Pass):
             else {}
         )
         extra_options_kwargs = {"extra_options": config.extra_options} if config.extra_options else {}
-        pkg = build(
-            model_id,
-            dtype=dtype_str,
-            execution_provider=ep_str,
-            load_weights=True,
-            trust_remote_code=trust_remote_code,
-            **text_only_kwargs,
-            **revision_kwargs,
-            **accuracy_kwargs,
-            **extra_options_kwargs,
-        )
+        flag_context = contextlib.nullcontext()
+        if config.mobius_flags:
+            from mobius import override_flags
+
+            flag_context = override_flags(**config.mobius_flags)
+        with flag_context:
+            pkg = build(
+                model_id,
+                dtype=dtype_str,
+                execution_provider=ep_str,
+                load_weights=True,
+                trust_remote_code=trust_remote_code,
+                **text_only_kwargs,
+                **revision_kwargs,
+                **accuracy_kwargs,
+                **extra_options_kwargs,
+            )
 
         # Determine which package components to export.
         all_keys = list(pkg.keys())
