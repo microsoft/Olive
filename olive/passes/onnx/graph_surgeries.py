@@ -445,9 +445,20 @@ class ZeroOutInput(Surgeon):
 
 
 class ReplaceTensorsWithConstants(Surgeon):
-    """Replace named tensors with constants of the specified dtype and value-derived shape."""
+    """Replace main-graph tensor outputs with constants.
+
+    ``replacements`` maps tensor names to objects containing an ONNX dtype name and
+    a scalar or nested-list value. The value determines the constant's shape. For example::
+
+        {"depth": {"dtype": "INT64", "value": 280},
+         "bias": {"dtype": "FLOAT", "value": [1.0, 2.0]}}
+
+    The dtype must match the target tensor, and concrete target dimensions must
+    match the value's shape. Numeric and boolean dtypes are supported, but not STRING.
+    """
 
     def __init__(self, replacements: dict[str, dict[str, Any]]):
+        """Check replacement names and store the specs for validation when applied."""
         if (
             not isinstance(replacements, dict)
             or not replacements
@@ -501,6 +512,7 @@ class ReplaceTensorsWithConstants(Surgeon):
 
     @classmethod
     def _make_constant(cls, name: str, replacement: dict[str, Any], output: ir.Value) -> ir.Tensor:
+        """Validate a replacement against its target and create the constant tensor."""
         if not isinstance(replacement, dict) or set(replacement) != {"dtype", "value"}:
             raise ValueError(f"Tensor '{name}' requires a dtype and value.")
         dtype_name, value = replacement["dtype"], replacement["value"]
