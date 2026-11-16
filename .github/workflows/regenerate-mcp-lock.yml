@@ -27,7 +27,7 @@ jobs:
 
     - name: Regenerate lockfile from PyPI
       run: |
-        uv lock --directory mcp --python 3.12 --default-index https://pypi.org/simple --upgrade-package mcp
+        uv lock --directory mcp --python 3.12 --default-index https://pypi.org/simple --upgrade
         uv lock --directory mcp --python 3.12 --default-index https://pypi.org/simple --check
 
     - name: Upload generated lockfile
