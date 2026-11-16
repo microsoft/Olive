@@ -553,7 +553,7 @@ class ReplaceTensorsWithConstants(Surgeon):
     def call_ir(self, model: ir.Model) -> ir.Model:
         targets = self._find_targets(model.graph)
         if any(output.dtype is None for _, output in targets.values()):
-            model = ShapeInferencePass()(ir.from_proto(ir.to_proto(model))).model
+            model = ShapeInferencePass()(model).model
             targets = self._find_targets(model.graph)
 
         constants = [
