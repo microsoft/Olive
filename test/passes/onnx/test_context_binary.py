@@ -494,8 +494,9 @@ def test_openvino_llm_pipeline_updates_decoder_config_and_compiles_only_context_
     ("provider_options", "device_filters"),
     [(None, None), ({"device_type": "NPU"}, {"npu_platform": "4000"})],
 )
+@pytest.mark.parametrize("reuse_exposed_ep", [False, True])
 def test_openvino_llm_weight_sharing_keeps_each_pair_alive_until_validation(
-    tmp_path, monkeypatch, provider_options, device_filters
+    tmp_path, monkeypatch, provider_options, device_filters, reuse_exposed_ep
 ):
     source_dir = tmp_path / "source"
     source_dir.mkdir()
@@ -515,10 +516,11 @@ def test_openvino_llm_weight_sharing_keeps_each_pair_alive_until_validation(
         "onnxruntime_ep_openvino",
         SimpleNamespace(get_ep_name=lambda: "OpenVINOExecutionProvider", get_library_path=lambda: "openvino.dll"),
     )
-    register = MagicMock()
+    register = MagicMock(side_effect=RuntimeError("registration failed") if reuse_exposed_ep else None)
     unregister = MagicMock()
     monkeypatch.setattr(onnxruntime, "register_execution_provider_library", register)
     monkeypatch.setattr(onnxruntime, "unregister_execution_provider_library", unregister)
+    monkeypatch.setattr(onnxruntime, "get_ep_devices", lambda: [SimpleNamespace(ep_name="OpenVINOExecutionProvider")])
     calls = []
 
     def generate(
@@ -546,7 +548,8 @@ def test_openvino_llm_weight_sharing_keeps_each_pair_alive_until_validation(
     ).run(model, str(tmp_path / "shared_output"))
 
     assert calls == [("context", "0", True), ("iterator", "1", True)]
-    assert register.call_count == unregister.call_count == 1
+    assert register.call_count == 1
+    assert unregister.call_count == int(not reuse_exposed_ep)
     assert (tmp_path / "shared_output" / "context_ctx.bin").is_file()
     assert result.model_component_names == ["context", "iterator", "lm_head"]
     serialized = result.to_json()["config"]["model_components"]
@@ -561,6 +564,61 @@ def test_openvino_llm_weight_sharing_keeps_each_pair_alive_until_validation(
         assert attributes.get("provider_options") == provider_options
         assert attributes.get("ep_device_filters") == device_filters
     assert "ep" not in component_attributes["lm_head"]
+
+
+@pytest.mark.parametrize(("device_filters", "select_physical"), [(None, False), ({"kind": "physical"}, True)])
+def test_openvino_llm_weight_sharing_selects_device_with_virtual_preference(
+    tmp_path, monkeypatch, device_filters, select_physical
+):
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    components = []
+    for name in ("context", "iterator", "lm_head"):
+        component_path = source_dir / f"{name}.onnx"
+        resave_model(get_onnx_model().model_path, component_path)
+        components.append(ONNXModelHandler(component_path))
+    model = CompositeModelHandler(
+        components,
+        ["context", "iterator", "lm_head"],
+        model_path=source_dir,
+        model_attributes={"llm_pipeline": {"context": ["context"], "iterator": ["iterator"], "lm_head": "lm_head"}},
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "onnxruntime_ep_openvino",
+        SimpleNamespace(get_ep_name=lambda: "OpenVINOExecutionProvider", get_library_path=lambda: "openvino.dll"),
+    )
+    physical = _ep_device(0xB03E)
+    physical.ep_metadata["kind"] = "physical"
+    virtual = _ep_device(0xB03E, "4000")
+    monkeypatch.setattr(onnxruntime, "__version__", "1.31.0")
+    monkeypatch.setattr(onnxruntime, "get_ep_devices", lambda: [physical, virtual])
+    monkeypatch.setattr(onnxruntime, "register_execution_provider_library", MagicMock())
+    monkeypatch.setattr(onnxruntime, "unregister_execution_provider_library", MagicMock())
+    selected_devices = []
+
+    def create_options():
+        options = MagicMock()
+        options.entries = {}
+        options.add_session_config_entry.side_effect = lambda key, value: options.entries.update({key: value})
+        options.add_provider_for_devices.side_effect = lambda devices, _: selected_devices.extend(devices)
+        return options
+
+    def create_session(model_path, sess_options):
+        output_path = Path(sess_options.entries["ep.context_file_path"])
+        _save_model(output_path, [_ep_context_node(0, "context_ctx.bin")])
+        (output_path.parent / "context_ctx.bin").write_bytes(b"shared context")
+        return object()
+
+    monkeypatch.setattr(onnxruntime, "SessionOptions", create_options)
+    monkeypatch.setattr(onnxruntime, "InferenceSession", create_session)
+    _openvino_pass({"compile_flow": "jit", "weight_sharing": True, "ep_device_filters": device_filters}).run(
+        model, str(tmp_path / "shared_output")
+    )
+
+    expected_device = physical if select_physical else virtual
+    assert len(selected_devices) == 2
+    assert all(device is expected_device for device in selected_devices)
 
 
 def test_apply_session_options_sets_typed_attributes_and_config_entries():

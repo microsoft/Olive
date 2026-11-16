@@ -499,7 +499,8 @@ class EPContextBinaryGenerator(Pass):
         output_dir.parent.mkdir(parents=True, exist_ok=True)
         pipeline = model.model_attributes["llm_pipeline"]
         selected_names = [*pipeline["context"], *pipeline["iterator"]]
-        registration_name = config.ep_registration_name or ep_package.get_ep_name()
+        ep_name = ep_package.get_ep_name()
+        registration_name = config.ep_registration_name or ep_name
         reserved_names = {"genai_config.json"}
         for name, component in components.items():
             filename = Path(component.model_path).name
@@ -532,7 +533,7 @@ class EPContextBinaryGenerator(Pass):
 
             for context_name, iterator_name in zip(pipeline["context"], pipeline["iterator"]):
                 sessions = []
-                with registered_ep_library(ort, registration_name, ep_package.get_library_path()):
+                with registered_ep_library(ort, registration_name, ep_package.get_library_path(), ep_name=ep_name):
                     try:
                         pair_models = []
                         for index, name in enumerate((context_name, iterator_name)):
@@ -552,6 +553,7 @@ class EPContextBinaryGenerator(Pass):
                                 session_options=options,
                                 ep_device_filters=config.ep_device_filters,
                                 ep_registration_name=config.ep_registration_name,
+                                prefer_ep_devices=self._prefer_openvino_virtual_device,
                                 shared_sessions=sessions,
                                 defer_binary_validation=True,
                             )
