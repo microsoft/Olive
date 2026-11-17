@@ -3947,7 +3947,7 @@
 <dl class="std option">
 <dt class="sig sig-object std" id="cmdoption-arg-weight_sharing">
 <span class="sig-name descname"><span class="pre">weight_sharing</span></span><span class="sig-prename descclassname"></span><a class="headerlink" href="#cmdoption-arg-weight_sharing" title="Link to this definition">#</a></dt>
-<dd><p>Whether to enable weight sharing between the component models. Only applicable to composite models.</p>
+<dd><p>Enable weight sharing between QNN components or paired OpenVINO context/iterator models. OpenVINO requires compile_flow=’jit’ and embed_context=False.</p>
 <p><strong>type:</strong> bool</p>
 <p><strong>default_value:</strong> False</p>
 <p><strong>search_defaults:</strong> None</p>
@@ -3983,7 +3983,7 @@
 <dl class="std option">
 <dt class="sig sig-object std" id="cmdoption-arg-update_genai_config">
 <span class="sig-name descname"><span class="pre">update_genai_config</span></span><span class="sig-prename descclassname"></span><a class="headerlink" href="#cmdoption-arg-update_genai_config" title="Link to this definition">#</a></dt>
-<dd><p>Update a single-model ORT GenAI role with the generated context model and provider settings.</p>
+<dd><p>Update an ORT GenAI role or OpenVINO LLM pipeline with generated context model and provider settings.</p>
 <p><strong>type:</strong> bool</p>
 <p><strong>default_value:</strong> False</p>
 <p><strong>search_defaults:</strong> None</p>
