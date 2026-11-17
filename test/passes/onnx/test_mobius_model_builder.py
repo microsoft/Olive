@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import sys
@@ -451,6 +452,37 @@ def test_hf_task_not_forwarded_to_mobius_build(tmp_path):
         _make_pass().run(_make_hf_model("org/model", task="text-generation"), out)
 
     assert "task" not in mock_build.call_args.kwargs
+
+
+@pytest.mark.parametrize("mobius_flags", [None, {"cuda_fused_deltanet": True, "offset_rmsnorm_model_dtype": True}])
+def test_mobius_flags_scope_only_the_build(tmp_path, mobius_flags):
+    out = tmp_path / "out"
+    pkg = _fake_pkg(["decoder", "vision_encoder", "embedding"], out)
+    active = {}
+
+    @contextlib.contextmanager
+    def override_flags(**flags):
+        active.update(flags)
+        yield
+        active.clear()
+
+    def build(*_args, **_kwargs):
+        assert active == (mobius_flags or {})
+        return pkg
+
+    config = {"precision": "fp32", **({"mobius_flags": mobius_flags} if mobius_flags else {})}
+    builder = create_pass_from_dict(MobiusBuilder, config, disable_search=True)
+    with (
+        patch("mobius.override_flags", side_effect=override_flags, create=True) as override,
+        patch("mobius.build", side_effect=build),
+        patch.object(MobiusBuilder, "_write_genai_config", return_value={}),
+    ):
+        builder.run(_make_hf_model("org/qwen3.5"), out)
+    if mobius_flags:
+        override.assert_called_once_with(**mobius_flags)
+    else:
+        override.assert_not_called()
+    assert not active
 
 
 def test_model_onnx_exists_after_run(tmp_path):
