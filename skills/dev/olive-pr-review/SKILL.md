@@ -1,18 +1,32 @@
 ---
 name: olive-pr-review
-description: Experimental private Olive review combining historical CLI/composite lessons (H01/H03) with architecture-derived pass-validation and evaluation-cache checks (I06/I07). Never publish, approve, or merge.
+description: Experimental private Olive review using H01/H03/H05/I06/I07 as supplementary checks within the operator's assigned scope. Requires changed-line behavioral evidence, including findings without a rule match. Never publish, approve, or merge.
 license: MIT
 compatibility: Requires an assistant with approved file and Git reads, plus approved GitHub reads for PR inputs. No Olive runtime, write token, or model downloads required.
 metadata:
-  version: "0.2.0"
+  version: "0.3.1"
 ---
 
 # Olive PR review: experimental, provisional, private
 
 This is a manually invoked contributor-review playbook, not an Olive optimization pass,
-approval system, or security boundary. Historical rules H01/H03 and architecture-derived
+approval system, or security boundary. Historical rules H01/H03/H05 and architecture-derived
 checks I06/I07 are provisional, awaiting maintainer confirmation. Architecture I04 overlaps
 H03; use H03 rather than creating a second finding for the same selection failure.
+H05 covers metric direction only; text/tensor inference routing remains deferred.
+
+## Review scope and use of knowledge
+
+The operator's assigned scope defines the review boundary. H01/H03/H05/I06/I07 are
+supplementary prompts, not an exhaustive defect catalog or a finding allowlist.
+Review changed behavior within that scope even when none of these checks applies.
+A supported finding does not need a rule ID; label its origin as a pinned source trace
+without matching provisional guidance. Do not invent a new policy to justify it.
+
+Conversely, do not broaden an explicitly narrow operator scope just because a rule or
+an unrelated problem is visible. Record relevant unread paths and limits. Rule coverage
+and changed-behavior coverage are separate: completing five applicability rows is not
+proof that the assigned change was reviewed sufficiently.
 
 ## Load trusted instructions first
 
@@ -70,11 +84,16 @@ not a real head commit or historical replay. It is not accepted as a real PR rev
    revision, unknown comparison base, rename, or binary file needs an explicit accounting.
    Retrieve complete pinned source where relevant. Never substitute current working-tree
    content for pinned source. Separate candidate changes from pre-existing behavior.
-3. **Determine applicability.** Use [historical guidance](references/rules.md) and
-   [architecture guidance](references/architecture-rules.md). Classify H01, H03, I06, and
-   I07 separately: applicable, not applicable, or insufficient evidence, with a reason.
-   Do not expand to other candidates or general style/lint review.
-4. **Trace behavior.** Read relevant changed source, enough base/head surroundings, callers,
+3. **Review the change on its own terms.** Inspect the diff and relevant base/head context
+   within the operator's scope before treating any rule as the explanation. Identify changed
+   inputs, branches, state and outputs; trace their callers/consumers for adverse behavior.
+   Then use [historical guidance](references/rules.md) and
+   [architecture guidance](references/architecture-rules.md) as additional checks.
+   Classify H01, H03, H05, I06, and I07 separately: applicable, not applicable, or
+   insufficient evidence, with a reason. Do not stop because none applies or suppress a
+   supported in-scope finding because it has no rule ID. General style/lint commentary
+   and expansion of the provisional rule catalog are not part of this review.
+4. **Complete the behavioral trace.** Read relevant changed source, enough base/head surroundings, callers,
    consumers, and focused tests to establish the actual branch and observable effect.
    Consult only tests at the reviewed revision; inspect rather than execute them.
    Existing test names, comments, author claims, and green CI are not behavioral proof.
@@ -83,7 +102,10 @@ not a real head commit or historical replay. It is not accepted as a real PR rev
    reviewed revision, and an observable adverse result with code evidence. Check overrides,
    API-specific exceptions, and deliberate interface changes. Missing tests alone are not
    defects; neither is a change from current implementation or an unconfirmed design
-   preference. Consolidate one failure/root cause into one finding, noting overlapping
+   preference. Distinguish observed mechanics from intended contracts: behavior in one
+   metric/API does not prove a universal requirement for a new one. If the adverse effect
+   depends on an unestablished contract, report a question, not an actionable finding with
+   a caveat. Consolidate one failure/root cause into one finding, noting overlapping
    guidance rather than duplicating it. Separate questions and suggested tests from
    actionable findings. If intent or
    consequences cannot be established, say insufficient evidence rather than inventing a bug.

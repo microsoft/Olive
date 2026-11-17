@@ -1,6 +1,6 @@
 # Private Olive review
 
-Template version: **0.2.0**. Experimental advisory output; never approval readiness.
+Template version: **0.3.1**. Experimental advisory output; never approval readiness.
 Replace placeholders and omit unused finding blocks, not evidence/status sections.
 
 ## Identity and load receipt
@@ -18,10 +18,16 @@ Replace placeholders and omit unused finding blocks, not evidence/status section
 
 ## Coverage and applicability
 
+Record the operator's assigned scope and the changed-behavior paths actually traced,
+including relevant paths without a matching rule. Separate unread context from a checked
+path with no supported adverse effect. The applicability table is supplementary coverage,
+not the review boundary or evidence of complete review.
+
 | Rule (provisional) | Applicable / not applicable / insufficient evidence | Reason and inspected paths |
 | --- | --- | --- |
 | H01 | | |
 | H03 | | |
+| H05 (direction only) | | |
 | I06 | | |
 | I07 | | |
 
@@ -32,8 +38,9 @@ unread relevant context, and whether an incomplete comparison limits any conclus
 
 Write "No supported finding" if none. For each finding:
 
-- ID; rule ID; **provisional**; impact/severity with rationale:
-- Origin: historical review (H01/H03) / architecture candidate (I06/I07);
+- ID; matching rule ID if any, otherwise "no matching provisional rule"; impact/severity with rationale:
+- Origin: historical review (H01/H03/H05) / architecture candidate (I06/I07) /
+  pinned source trace without matching guidance; guidance remains **provisional**;
   overlapping guidance, if any (one finding per failure/root cause):
 - File and line at reviewed head (or explicitly synthetic identity), with pinned citation:
 - Concrete input and failure scenario:
@@ -45,6 +52,8 @@ Write "No supported finding" if none. For each finding:
 ## Questions and suggested tests
 
 Keep uncertain intent and missing-test suggestions separate from actionable findings.
+If the alleged harm requires an unresolved contract, place it here rather than reporting
+an actionable defect whose caveat admits that the required contract is unknown.
 
 ## Validation and limitations
 

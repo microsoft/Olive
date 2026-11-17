@@ -1,11 +1,16 @@
 # Provisional historical-review knowledge
 
-Knowledge version: **0.2.0**. H01/H03 scope and exceptions unchanged. Source snapshot:
+Knowledge version: **0.3.1** clarifies metric-contract uncertainty without adding a rule.
+Version 0.3.0 added H05 direction guidance. H01/H03 scope and exceptions are unchanged,
+with source snapshot:
 `ea6ae28111df93a82a0b04197751a57adba9d258`.
 Recheck relevant behavior at the review's pinned revisions; this snapshot is not a
-promise that future Olive versions retain every detail. Neither rule is approved policy.
+promise that future Olive versions retain every detail. None of these rules is approved policy.
 These rules originate in historical reviews, corroborated by current code/tests.
 The separate [architecture checks](architecture-rules.md) retain original IDs I06/I07.
+These checks supplement the operator's assigned review scope; they do not exclude
+source-supported findings without a matching rule. Deferred knowledge is not a prohibition
+on tracing relevant changed behavior, nor permission to invent a normative contract.
 
 ## H01: capture CLI intent must reach the intended configuration
 
@@ -117,3 +122,95 @@ singleton handler case are useful targeted verification, not grounds for finding
 corroborated by
 [the copying correction](https://github.com/microsoft/Olive/commit/ef2a4ee5ed04efbffa8fea57babc08becc6d674c)
 and current selection assertions. These are evidence for provisional guidance, not approval.
+
+## H05: metric direction must reach the intended ranking
+
+**Plain-language scenario:** a larger transcription error is worse, not better.
+Treating Word Error Rate (WER) like a score to maximize can select the worse model
+even when both numerical measurements are correct.
+
+**Trigger:** changes to WER direction defaults, `higher_is_better` overrides, or the
+propagation of that direction into engine objectives and search comparisons. For a
+new metric, establish its actual numerical meaning before applying this reasoning.
+This increment covers direction, not H05's separate text/tensor inference-routing concern.
+
+**Observed path at `68f212f8fc0288d621f54542182ddea5fbb729af`:**
+
+- `olive/evaluator/metric.py::Metric.validate_sub_types` defaults accuracy subtype
+  `wer` to `higher_is_better=False`. Other accuracy subtypes take the True default
+  in this branch, including `rtfx`. Both branches preserve an explicitly supplied
+  boolean through `item.get`; the default does not unconditionally replace an override.
+- `olive/evaluator/accuracy.py::RealTimeFactor.measure` computes audio duration divided
+  by inference time. This RTFx is a speed factor: higher is faster, not a duration to minimize.
+  `WordErrorRate.measure` returns the error measurement, not an inverted quality score.
+- `olive/engine/engine.py::Engine.resolve_objectives` copies direction and priority from
+  metric config for subtypes with positive priority. `olive/search/search_results.py`
+  uses direction multipliers in `SearchResults.__init__`, `_get_results_list`, `sort`,
+  and `meets_goals`. `olive/engine/footprint.py::Footprint._resolve_metrics` separately
+  uses objective direction for goal comparisons. Trace the affected consumer; these
+  are not interchangeable selection algorithms.
+
+**Review procedure:**
+
+1. Establish the metric's meaning at the reviewed revision: raw error, quality score,
+   reciprocal speed, or an intentionally transformed value. Identify a reachable
+   configuration, including omitted versus explicit direction and positive priority
+   when claiming a model-ranking effect.
+2. Follow the actual config validator, recipe overrides, objective construction and
+   affected comparison. Compare base/head behavior; a declared default or result's
+   direction field alone does not prove which value the ranker consumes.
+3. Use two concrete values to show the adverse ordering, or a supported goal and value
+   to show an inverted acceptance decision. Check equivalent implementations and
+   deliberate interface changes before reporting a regression.
+
+**Finding threshold:** establish a changed line and a reachable supported request whose
+effective direction now favors a worse measurement or applies the wrong goal comparison.
+For example, with only ranked WER and no direction override, changing its default to True
+would prefer WER 0.40 over 0.10; inspect the actual consumer before asserting that result.
+This is an illustrative regression, not a defect observed in the source snapshot.
+If intended semantics or reachability is unknown, ask a question instead of declaring a bug.
+
+**Exceptions and valid counterexamples:** an explicit direction override is not itself
+a defect, even when it differs from the default. Where the reviewed API supports such
+overrides, trace whether the change preserves that contract. A new metric may intentionally
+have a fixed direction; neighboring validators and a shared field alone do not prove that
+every metric must support the same override. Establish the applicable contract before
+calling an overwrite or a rejected override a defect. If that contract is unresolved, ask
+whether direction is fixed or configurable rather than prescribing either as policy.
+An equivalent refactor preserving omitted/explicit values and consumer behavior is valid.
+Subtypes with nonpositive priority do not enter `resolve_objectives`; do not claim model
+selection changed solely because their metadata changed. Multi-objective ranking also
+depends on priority and other values. RTFx must not inherit WER's minimizing direction
+merely because both use text inference. Custom metrics require their own semantics;
+ranked custom config requires explicit direction in this snapshot. Do not generalize
+WER's default to every accuracy metric, backend, removed CER subtype, or historical version.
+Pre-existing defaults or goal-resolution limitations are not introduced PR regressions.
+
+**Test evidence (inspected, not executed):**
+`test/evaluator/test_accuracy.py::TestWordErrorRate` checks zero, nonzero and partial
+errors; `TestRealTimeFactor.test_rtfx_computation` checks 10 seconds / 2 seconds = 5.
+These measure values, not config defaults or model selection.
+`test/evaluator/test_metric.py::TestEvaluation.test_metrics_config` does not directly
+assert WER/RTFx defaults or override preservation.
+`test/search/test_search_results.py::TestSearchResults.test_sort` uses explicit
+accuracy/latency objectives and checks ordering; it does not connect WER config to search.
+No focused WER config-to-ranking regression was established in this bounded inspection.
+Missing coverage is suggested verification, not a finding.
+
+**Enforcement:** prefer deterministic tests for omitted WER direction, both explicit
+boolean overrides, an RTFx higher-is-better control, and two ranked WER results propagated
+from config into the consumer. These are proposed tests, not execution evidence.
+AI guidance establishes applicability, numerical meaning, override reachability and impact.
+
+**Smallest maintainer question:** should omitted WER direction remain minimizing while
+explicit boolean overrides remain supported, and which config-to-ranking test owns that contract?
+
+**Public provenance:** the original
+[metric-direction comment on PR #2444](https://github.com/microsoft/Olive/pull/2444#discussion_r3197089592)
+was AI-origin, not human architectural policy. The
+[corrective commit](https://github.com/microsoft/Olive/commit/e1a1a71c8bf85c852453a2cf1f61d2a04c43eeb9)
+and [final metric diff](https://github.com/microsoft/Olive/commit/b8602e9d41718222cb090ed29c70dcb54e4f8f71)
+support the scoped historical interpretation; current source supplies the consumer trace.
+That study PR and related fixes are extraction evidence, not unseen evaluation cases.
+The architecture connection is evaluator configuration -> engine objective -> search/footprint,
+not a newly implemented I08 or I11 rule.

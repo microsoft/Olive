@@ -1,17 +1,30 @@
 # Experimental Olive PR review Skill
 
 A manually invoked, private advisory reviewer combining historical-review lessons
-**H01/H03** with architecture-derived checks **I06/I07**. All four are **provisional**,
+**H01/H03/H05** with architecture-derived checks **I06/I07**. All five are **provisional**,
 pending maintainer confirmation. No service, automatic workflow, approval, or merge capability.
 This directory is portable Skill source, not a Python package.
 
 | Origin | Implemented guidance | Detail |
 | --- | --- | --- |
-| Historical PR reasoning | H01: capture CLI intent; H03: explicit composite selection | [Historical rules and exceptions](references/rules.md) |
+| Historical PR reasoning | H01: capture CLI intent; H03: explicit composite selection; H05: metric direction | [Historical rules and exceptions](references/rules.md) |
 | Repository architecture | I06: validation before cached success; I07: evaluation-request identity | [Architecture procedures, evidence, and questions](references/architecture-rules.md) |
 
-Version **0.2.0** adds the architecture checks to the same reviewer, not separate Skills.
+Version **0.3.1** makes the five checks supplementary to the operator's assigned review
+scope and clarifies uncertainty about metric override contracts. Supported in-scope findings
+do not need a matching rule. No new historical or architecture rule is added.
+Version 0.3.0 added the direction portion of H05 to the same reviewer, not a separate
+Skill. Text/tensor routing knowledge remains deferred. I06/I07's reference remains version 0.2.0;
+its checks and exceptions are unchanged. Record each loaded file's own version/hash.
 Overlapping knowledge informs one finding per failure, not duplicate comments.
+
+**Evaluation status:** a small paired exploratory evaluation of v0.3.0 did not establish
+incremental defect-detection benefit. Substantive review scope differed: the playbook
+restricted review to its checks while the baseline could investigate the broader assigned
+scope. This motivates the scope clarification, not a claim that it fixes the measured gap.
+Version 0.3.1 has not yet demonstrated improved detection; independent maintainer assessment
+and fresh matched evaluation remain pending. Earlier cases now inform development and must
+not be reused as independent evidence of improvement.
 
 ## Try it safely
 
@@ -135,7 +148,10 @@ and tests at merge-base/head. Do not substitute dirty worktree or default-branch
 Keep trusted guidance separate from untrusted candidate artifacts.
 Save collection metadata, hashes, missing/truncated evidence and acquisition times
 under <new-private-output-directory>. Stop if the available tools cannot do this.
-Apply only relevant H01/H03/I06/I07 checks. Require concrete changed behavior;
+Review changed behavior within the operator-assigned scope even without a matching rule.
+Use relevant H01/H03/H05/I06/I07 checks as supplementary prompts, not a finding allowlist.
+H05 guidance covers direction, not text routing.
+Require concrete changed behavior;
 intent-dependent concerns are questions. No supported finding is acceptable.
 Recheck both PR SHAs before finalizing. Save a private report using the trusted template
 in that same directory. If this session cannot write, return terminal text for an
@@ -236,6 +252,30 @@ Diffusers and Hugging Face selection have different paths. Observed Composite be
 is not a universal model-selection design promise; intended duplicate timing remains a
 maintainer question.
 
+## H05 walkthrough: an error metric is not a quality score
+
+At source snapshot `68f212f8fc0288d621f54542182ddea5fbb729af`, suppose a search
+compares models with WER 0.10 and 0.40, with WER as its only ranked objective:
+
+1. `olive/evaluator/metric.py::Metric.validate_sub_types` supplies
+   `higher_is_better=False` for omitted WER direction. An explicit boolean is retained.
+2. `olive/engine/engine.py::Engine.resolve_objectives` copies that direction into the
+   objective when the subtype has positive priority. Evaluation-only subtypes do not
+   enter that objective dictionary.
+3. `olive/search/search_results.py::SearchResults` applies a direction multiplier when
+   ranking feedback. Minimizing WER favors 0.10; incorrectly maximizing it favors 0.40.
+   The measurements can be correct while the selection is wrong.
+
+The lesson came from an AI-origin comment and corrective code in #2444; it is not an
+endorsed human policy. Architecture evidence explains why a config default can affect a
+later model choice. A finding needs changed behavior, a reachable request, and the actual
+consumer trace, not just a missing test or a field that looks suspicious.
+
+There are important controls: preserving the default in a refactor is valid; explicit
+overrides may be intentional; and RTFx (audio duration / inference time) is higher-is-better,
+despite sharing speech inference with WER. The current metric-value tests do not establish
+WER config-to-ranking coverage. This increment does not implement text/tensor routing.
+
 ## I06 walkthrough: reusable output versus a valid request
 
 Source rechecked at `93de1da4251363e3875f4d02161cab0aacaece13`; the relevant runtime
@@ -284,10 +324,31 @@ The focused engine test varies an accuracy goal and checks reuse/reevaluation ca
 it does not measure real numerical differences. Tests were inspected, not run.
 External data/script/runtime changes are not proven to be fingerprinted.
 
+## Historical-candidate coverage
+
+Historical reviews supply evidence-backed candidates, not one Skill per PR or a set of
+automatically approved rules. The first study identified ten candidates; this package
+implements only the portions listed below. Links within the historical guidance identify
+the public source discussions/corrections and distinguish human, AI-assisted and AI origins.
+
+| Candidate | Status | Reference / boundary |
+| --- | --- | --- |
+| H01: capture CLI booleans | Implemented | [H01](references/rules.md#h01-capture-cli-intent-must-reach-the-intended-configuration); three Model Builder flags, not universal argparse policy. |
+| H02: producer-specific QDQ exclusions | Deferred | Requires supported-producer naming evidence. |
+| H03: explicit composite selection | Implemented | [H03](references/rules.md#h03-explicit-compositemodel-selection); config/handler selection, not all model APIs. |
+| H04: graph transformations | Deferred | Requires revision-specific graph and artifact evidence. |
+| H05: evaluator metric semantics | Partial | [H05](references/rules.md#h05-metric-direction-must-reach-the-intended-ranking); direction and consumers only, not text/tensor routing. |
+| H06: BF16/provider test evidence | Deferred | Requires hardware/provider-specific evidence. |
+| H07: optional telemetry | Deferred | Ownership, retries and failure handling need separate adjudication. |
+| H08: INT3 producer/runtime boundary | Deferred | Numerical/layout contracts remain separate. |
+| H09: package versus examples | Deferred | Requires packaging intent confirmation. |
+| H10: named build scheduling | Deferred | Requires concurrency and shared-state scope. |
+
 ## Architecture-candidate coverage
 
-These are original research IDs, not approved policy. "Deferred" means outside this
-increment, not disproved. The full research documents remain outside this contribution.
+These are original research IDs, not approved policy. "Deferred" means not encoded as
+guidance in this increment, not disproved or excluded from the operator's review scope.
+The full research documents remain outside this contribution.
 Only the selected checks were revalidated for this increment.
 
 | Candidate | Status | Reference / rationale |
