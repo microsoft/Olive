@@ -50,6 +50,15 @@ class OnnxBlockWiseRtnQuantization(Pass):
                 default_value=True,
                 description="Whether to use symmetric quantization. Default value is True.",
             ),
+            "quantize_transposed_weights": PassConfigParam(
+                type_=bool,
+                default_value=False,
+                description=(
+                    "Also quantize MatMul nodes whose weight is a 2D Transpose of a constant initializer, such as an"
+                    " LM head tied to the embedding table. The transposed weight gets its own MatMulNBits"
+                    " initializer; the original initializer is kept for its other consumers."
+                ),
+            ),
             "accuracy_level": PassConfigParam(
                 type_=AccuracyLevel,
                 default_value=AccuracyLevel.unset,
@@ -88,6 +97,7 @@ class OnnxBlockWiseRtnQuantization(Pass):
             config.axis,
             config.is_symmetric,
             config.accuracy_level,
+            config.quantize_transposed_weights,
         )
         return ir_model_to_olive_model(ir_model, output_model_path, config)
 
@@ -101,6 +111,7 @@ class OnnxBlockWiseRtnQuantization(Pass):
         axis: int = 0,
         is_symmetric: bool = True,
         accuracy_level: AccuracyLevel = AccuracyLevel.unset,
+        quantize_transposed_weights: bool = False,
     ):
         nodes_to_exclude = nodes_to_exclude or []
         nodes_to_include = nodes_to_include or []
@@ -122,9 +133,14 @@ class OnnxBlockWiseRtnQuantization(Pass):
             ):
                 # MatMul weight is inputs[1], Gather weight (embedding table) is inputs[0]
                 weight_idx = 1 if node.op_type == str(OpType.MatMul) else 0
+                transposed = None
                 if not node.inputs[weight_idx].is_initializer():
-                    logger.debug("skip to quantize %s as it has no initializer", node_name)
-                    continue
+                    if quantize_transposed_weights and node.op_type == str(OpType.MatMul):
+                        transposed = self._transposed_initializer(node.inputs[weight_idx])
+                    if transposed is None:
+                        logger.debug("skip to quantize %s as it has no initializer", node_name)
+                        continue
+                    transpose_node = node.inputs[weight_idx].producer()
 
                 if node.op_type == str(OpType.Gather) and bits not in (4, 8):
                     logger.warning(
@@ -135,7 +151,7 @@ class OnnxBlockWiseRtnQuantization(Pass):
                     continue
 
                 quantized_node, initializer_graph = self._quantize(
-                    node, bits, block_size, axis, accuracy_level, is_symmetric
+                    node, bits, block_size, axis, accuracy_level, is_symmetric, transposed
                 )
 
                 if quantized_node.op_type in (OpType.MatMulNBits, OpType.GatherBlockQuantized):
@@ -160,6 +176,8 @@ class OnnxBlockWiseRtnQuantization(Pass):
                     ir.convenience.replace_nodes_and_values(
                         node.graph, node, [node], [quantized_node], node.outputs, quantized_node.outputs
                     )
+                    if transposed is not None and not transpose_node.outputs[0].uses():
+                        transpose_node.graph.remove(transpose_node, safe=True)
             else:
                 logger.debug("skip to quantize %s ...", node_name)
 
@@ -183,7 +201,14 @@ class OnnxBlockWiseRtnQuantization(Pass):
             logger.info("Removed %d unused initializers after quantization.", len(unused))
 
     def _quantize(
-        self, node: ir.Node, bits: int, block_size: int, axis: int, accuracy_level: AccuracyLevel, is_symmetric: bool
+        self,
+        node: ir.Node,
+        bits: int,
+        block_size: int,
+        axis: int,
+        accuracy_level: AccuracyLevel,
+        is_symmetric: bool,
+        transposed: Optional[ir.Value] = None,
     ) -> tuple[ir.Node, ir.Graph]:
         """Quantize the weight of the target node and return the new nodes.
 
@@ -197,7 +222,7 @@ class OnnxBlockWiseRtnQuantization(Pass):
         logger.debug("Start quantizing %s ...", node.name)
 
         if node.op_type == OpType.MatMul:
-            return self._quantize_matmul(node, bits, block_size, accuracy_level, is_symmetric)
+            return self._quantize_matmul(node, bits, block_size, accuracy_level, is_symmetric, transposed)
         elif node.op_type == OpType.Gather:
             return self._quantize_gather(node, bits, block_size, axis, is_symmetric)
         else:
@@ -219,15 +244,40 @@ class OnnxBlockWiseRtnQuantization(Pass):
         if not is_graph_output:
             node.outputs[0].name = node.outputs[0].name + f"_Q{bits}"
 
+    @staticmethod
+    def _transposed_initializer(value: ir.Value) -> Optional[ir.Value]:
+        """Return W when value is Transpose(W) of a 2D constant initializer W, else None."""
+        producer = value.producer()
+        if producer is None or producer.op_type != "Transpose" or producer.domain not in ("", "ai.onnx"):
+            return None
+        source = producer.inputs[0]
+        if source is None or not source.is_initializer() or source.const_value is None:
+            return None
+        perm = producer.attributes.get_ints("perm", None)
+        if len(source.const_value.shape) != 2 or (perm is not None and list(perm) != [1, 0]):
+            return None
+        return source
+
     def _quantize_matmul(
-        self, node: ir.Node, bits: int, block_size: int, accuracy_level: AccuracyLevel, is_symmetric: bool
+        self,
+        node: ir.Node,
+        bits: int,
+        block_size: int,
+        accuracy_level: AccuracyLevel,
+        is_symmetric: bool,
+        transposed: Optional[ir.Value] = None,
     ) -> tuple[ir.Node, ir.Graph]:
         """Quantize weight B of MatMul node to int4 or int8.
 
-        Currently only support 2D constant matrix blockwise quantization.
+        Currently only support 2D constant matrix blockwise quantization. When ``transposed`` is given, B is
+        ``Transpose(transposed)`` and the quantized weight is named after ``transposed`` with a ``_T`` suffix.
         """
-        node_initializer = node.inputs[1]
+        node_initializer = transposed if transposed is not None else node.inputs[1]
         b_ndarray = node_initializer.const_value.numpy()
+        weight_name = node_initializer.name
+        if transposed is not None:
+            b_ndarray = np.ascontiguousarray(b_ndarray.T)
+            weight_name += "_T"
 
         if len(b_ndarray.shape) != 2:
             logger.debug("MatMul weight is not 2D. Skip to quantize")
@@ -235,10 +285,10 @@ class OnnxBlockWiseRtnQuantization(Pass):
 
         packed, scales, zero_point = self._qbits_block_quant(b_ndarray, bits, block_size, is_symmetric)
 
-        b_quant = ir.Value(name=node_initializer.name + f"_Q{bits}", const_value=ir.tensor(packed))
-        scales_tensor = ir.Value(name=node_initializer.name + "_scales", const_value=ir.tensor(scales))
+        b_quant = ir.Value(name=weight_name + f"_Q{bits}", const_value=ir.tensor(packed))
+        scales_tensor = ir.Value(name=weight_name + "_scales", const_value=ir.tensor(scales))
         if not is_symmetric:
-            zero_point_tensor = ir.Value(name=node_initializer.name + "_zero_point", const_value=ir.tensor(zero_point))
+            zero_point_tensor = ir.Value(name=weight_name + "_zero_point", const_value=ir.tensor(zero_point))
             node_inputs = [node.inputs[0], b_quant, scales_tensor, zero_point_tensor]
         else:
             node_inputs = [node.inputs[0], b_quant, scales_tensor]

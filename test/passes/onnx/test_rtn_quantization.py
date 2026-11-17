@@ -487,3 +487,73 @@ class TestRTNQuantization:
         assert "weight" not in init_names, (
             f"Original FP32 'weight' initializer should have been removed, found: {init_names}"
         )
+
+    @pytest.mark.parametrize("quantize_transposed_weights", [False, True])
+    def test_rtn_quantization_tied_lm_head(self, tmp_path, quantize_transposed_weights):
+        """An LM head tied to the embedding (MatMul(x, Transpose(E))) is quantized only on request."""
+        table = np.random.default_rng(0).standard_normal((64, 32)).astype(np.float32)
+        embed = onnx.helper.make_node("Gather", ["embed_tokens", "input_ids"], ["hidden"], name="embed/Gather")
+
+        def save(name, nodes, initializers):
+            graph = onnx.helper.make_graph(
+                [embed, *nodes],
+                name,
+                [onnx.helper.make_tensor_value_info("input_ids", onnx.TensorProto.INT64, [1, 4])],
+                [onnx.helper.make_tensor_value_info("logits", onnx.TensorProto.FLOAT, [1, 4, 64])],
+                initializer=[onnx.numpy_helper.from_array(table, "embed_tokens"), *initializers],
+            )
+            model = onnx.helper.make_model(graph, producer_name="olive-test")
+            model.opset_import[0].version = 13
+            model.ir_version = 10
+            path = tmp_path / f"{name}.onnx"
+            onnx.save(model, str(path))
+            return path
+
+        tied = save(
+            "tied",
+            [
+                onnx.helper.make_node(
+                    "Transpose", ["embed_tokens"], ["embed_t"], name="lm_head/Transpose", perm=[1, 0]
+                ),
+                onnx.helper.make_node("MatMul", ["hidden", "embed_t"], ["logits"], name="lm_head/MatMul"),
+            ],
+            [],
+        )
+        untied = save(
+            "untied",
+            [onnx.helper.make_node("MatMul", ["hidden", "lm_head"], ["logits"], name="lm_head/MatMul")],
+            [onnx.numpy_helper.from_array(np.ascontiguousarray(table.T), "lm_head")],
+        )
+        accelerator_spec = AcceleratorSpec(accelerator_type="CPU", execution_provider="CPUExecutionProvider")
+
+        def quantize(path, **extra):
+            p = create_pass_from_dict(
+                OnnxBlockWiseRtnQuantization,
+                {"bits": 4, "block_size": 32, "is_symmetric": True, "nodes_to_include": ["lm_head/MatMul"], **extra},
+                disable_search=True,
+                accelerator_spec=accelerator_spec,
+            )
+            return p.run(ONNXModelHandler(model_path=str(path)), tmp_path / f"{path.stem}_q.onnx").model_path
+
+        tied_q = quantize(tied, quantize_transposed_weights=quantize_transposed_weights)
+        ir_model = ir.load(tied_q)
+        op_types = sorted(n.op_type for n in ir_model.graph.all_nodes())
+        assert "embed_tokens" in ir_model.graph.initializers, "The embedding table must stay for the Gather"
+        if not quantize_transposed_weights:
+            assert op_types == ["Gather", "MatMul", "Transpose"]
+            return
+
+        assert op_types == ["Gather", str(OpType.MatMulNBits)], "Transpose should be removed once unused"
+        head = next(n for n in ir_model.graph.all_nodes() if n.op_type == OpType.MatMulNBits)
+        assert head.attributes.get_int("K") == 32
+        assert head.attributes.get_int("N") == 64
+        assert head.inputs[1].name == "embed_tokens_T_Q4"
+
+        # Quantizing the tied head matches quantizing an explicit untied copy of E^T bit for bit.
+        import onnxruntime as ort
+
+        feed = {"input_ids": np.array([[1, 5, 9, 63]], dtype=np.int64)}
+        tied_out = ort.InferenceSession(str(tied_q), providers=["CPUExecutionProvider"]).run(None, feed)[0]
+        untied_q = quantize(untied)
+        untied_out = ort.InferenceSession(str(untied_q), providers=["CPUExecutionProvider"]).run(None, feed)[0]
+        np.testing.assert_array_equal(tied_out, untied_out)
