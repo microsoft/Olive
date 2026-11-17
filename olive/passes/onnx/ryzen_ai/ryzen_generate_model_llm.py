@@ -79,7 +79,10 @@ class RyzenGenerateModelLLM(Pass):
     def _run_for_config(
         self, model: Union[HfModelHandler, ONNXModelHandler], config: BasePassConfig, output_model_path: str
     ) -> ONNXModelHandler:
-        from model_generate import generate_model
+        try:
+            from model_generate import generate_model
+        except ImportError:
+            from ryzenai_onnx_utils.generate import generate_model
 
         # Resolve input model path
         if isinstance(model, ONNXModelHandler):
