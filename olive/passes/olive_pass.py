@@ -99,6 +99,14 @@ class Pass(ABC):
         """
         return True
 
+    def is_cacheable(self) -> bool:
+        """Whether a run of the pass with its config can be reused from the cache instead of running again.
+
+        The default value is True. Override to return False when the run has side effects outside the output model
+        path, such as editing user files in place, which a cache hit would silently skip.
+        """
+        return True
+
     @classmethod
     def get_config_params(
         cls,

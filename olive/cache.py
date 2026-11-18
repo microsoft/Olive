@@ -423,7 +423,11 @@ class OliveCache:
             model_json_config = model_json["config"]
             model_attributes = model_json_config.get("model_attributes") or {}
 
-            if model_attributes.get("no_flatten"):
+            if model_attributes.get("keep_component_paths"):
+                # The components live at a user-owned location outside the cache (for example a package edited in
+                # place). Reference them where they are instead of copying them into the output directory.
+                model_json = self._save_additional_files(model_json, actual_output_dir)
+            elif model_attributes.get("no_flatten"):
                 # Preserve directory structure for packages whose components live
                 # in separate subdirectories under a shared root.
                 source_path = Path(model_json_config["model_path"])
