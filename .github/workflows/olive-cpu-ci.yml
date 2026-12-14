@@ -52,6 +52,9 @@ jobs:
 
       - name: Run CPU tests
         shell: pwsh
+        env:
+          # Transformers Hub kernels reject meta tensors during quantized checkpoint loading.
+          USE_HUB_KERNELS: "NO"
         run: |
           python -m coverage run --source=olive -m pytest -v -s -p no:warnings --disable-warnings `
             --log-cli-level=WARNING --junitxml=logs/TestOlive.xml -m "not openvino and not amd" test `
