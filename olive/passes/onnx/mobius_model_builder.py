@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, ClassVar
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
 
 from pydantic import Field
 
@@ -153,14 +153,13 @@ class MobiusBuilder(Pass):
                 ),
             ),
             "prune_prefill_prefix": PassConfigParam(
-                type_=bool,
+                type_=bool | Literal["runtime"],
                 default_value=False,
-                description="Project only the final valid token to logits for supported generation models.",
-            ),
-            "runtime_last_token_indices": PassConfigParam(
-                type_=bool,
-                default_value=False,
-                description="Use runtime final-token indices for Qwen3-VL. Requires prune_prefill_prefix.",
+                description=(
+                    "Prefill logit pruning policy for supported generation models. False keeps all logits, "
+                    "True keeps the last physical sequence position, and 'runtime' adds per-sequence "
+                    "last_token_indices for right-padded batches."
+                ),
             ),
             "disable_deepstack": PassConfigParam(
                 type_=bool,
@@ -257,17 +256,16 @@ class MobiusBuilder(Pass):
             raise ValueError(
                 "MobiusBuilder: genai_config and processor_config overrides require a full package export."
             )
-        if config.runtime_last_token_indices and not config.prune_prefill_prefix:
-            raise ValueError("MobiusBuilder: runtime_last_token_indices requires prune_prefill_prefix.")
-
         output_dir = Path(output_model_path)
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        build_options = {
+        build_options: dict[str, bool | str] = {
             name: True
-            for name in ("text_only", "prune_prefill_prefix", "runtime_last_token_indices", "disable_deepstack")
+            for name in ("text_only", "disable_deepstack")
             if getattr(config, name)
         }
+        if config.prune_prefill_prefix:
+            build_options["prune_prefill_prefix"] = config.prune_prefill_prefix
         revision_kwargs = {"revision": revision} if revision is not None else {}
         accuracy_kwargs = (
             {"matmul_nbits_accuracy_level": config.matmul_nbits_accuracy_level}

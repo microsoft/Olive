@@ -611,7 +611,7 @@ def test_hf_task_not_forwarded_to_mobius_build(tmp_path):
 def test_qwen_compatibility_options_only_forward_when_enabled(tmp_path, enabled):
     out = tmp_path / "out"
     pkg = _fake_pkg(["decoder", "vision_encoder", "embedding"], out)
-    options = dict.fromkeys(("prune_prefill_prefix", "runtime_last_token_indices", "disable_deepstack"), enabled)
+    options = dict.fromkeys(("prune_prefill_prefix", "disable_deepstack"), enabled)
     with _patch_build(pkg) as mock_build:
         _make_pass(**options).run(_make_hf_model("org/qwen3-vl"), out)
     for name in options:
@@ -621,13 +621,19 @@ def test_qwen_compatibility_options_only_forward_when_enabled(tmp_path, enabled)
             assert name not in mock_build.call_args.kwargs
 
 
-def test_runtime_last_token_indices_requires_pruning(tmp_path):
-    with (
-        patch("mobius.build") as mock_build,
-        pytest.raises(ValueError, match="runtime_last_token_indices requires prune_prefill_prefix"),
-    ):
-        _make_pass(runtime_last_token_indices=True).run(_make_hf_model("org/qwen3-vl"), tmp_path / "out")
-    mock_build.assert_not_called()
+def test_runtime_prefill_pruning_policy_is_forwarded_unchanged(tmp_path):
+    out = tmp_path / "out"
+    pkg = _fake_pkg(["decoder", "vision_encoder", "embedding"], out)
+    with _patch_build(pkg) as mock_build:
+        _make_pass(prune_prefill_prefix="runtime").run(_make_hf_model("org/model"), out)
+
+    assert mock_build.call_args.kwargs["prune_prefill_prefix"] == "runtime"
+    assert "runtime_last_token_indices" not in mock_build.call_args.kwargs
+
+
+def test_invalid_prefill_pruning_policy_is_rejected():
+    with pytest.raises(ValueError, match="prune_prefill_prefix"):
+        _make_pass(prune_prefill_prefix="always")
 
 
 def test_model_onnx_exists_after_run(tmp_path):
