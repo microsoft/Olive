@@ -260,9 +260,7 @@ class MobiusBuilder(Pass):
         output_dir.mkdir(parents=True, exist_ok=True)
 
         build_options: dict[str, bool | str] = {
-            name: True
-            for name in ("text_only", "disable_deepstack")
-            if getattr(config, name)
+            name: True for name in ("text_only", "disable_deepstack") if getattr(config, name)
         }
         if config.prune_prefill_prefix:
             build_options["prune_prefill_prefix"] = config.prune_prefill_prefix
