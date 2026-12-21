@@ -136,6 +136,8 @@ def hash_function(function):  # pragma: no cover
 def hash_object(obj):  # pragma: no cover
     f = io.BytesIO()
     pickle.dump(obj, f)
+    # rewind so the hash covers the pickled bytes rather than an empty read from the end of the stream
+    f.seek(0)
     return hash_io_stream(f)
 
 
