@@ -1,0 +1,88 @@
+name: Olive CPU CI
+
+on:
+  pull_request:
+    branches: [main]
+  merge_group:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: CPU tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            test/requirements-test.txt
+            test/requirements-test-cpu.txt
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          python -m pip install torch
+          python -m pip install .
+          python -m pip install onnxruntime
+          python -m pip install -r test/requirements-test-cpu.txt
+          python -m pip list
+
+      - name: Run CPU tests
+        shell: pwsh
+        env:
+          # Transformers Hub kernels reject meta tensors during quantized checkpoint loading.
+          USE_HUB_KERNELS: "NO"
+        run: |
+          python -m coverage run --source=olive -m pytest -v -s -p no:warnings --disable-warnings `
+            --log-cli-level=WARNING --junitxml=logs/TestOlive.xml -m "not openvino and not amd" test `
+            --basetemp "$env:RUNNER_TEMP/.pytest_basetemp"
+
+      - name: Generate coverage report
+        if: ${{ !cancelled() && hashFiles('.coverage') != '' }}
+        run: python -m coverage xml -o logs/coverage.xml
+
+      - name: Upload test reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: olive-cpu-reports-${{ matrix.os }}
+          path: |
+            logs/TestOlive.xml
+            logs/coverage.xml
+
+  result:
+    name: Olive CPU CI result
+    if: ${{ always() }}
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      MATRIX_RESULT: ${{ needs.test.result }}
+    steps:
+      - name: Require the CPU matrix to pass
+        run: |
+          echo "CPU test matrix (Linux and Windows): $MATRIX_RESULT" >> "$GITHUB_STEP_SUMMARY"
+          test "$MATRIX_RESULT" = success
