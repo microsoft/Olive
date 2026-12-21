@@ -45,7 +45,7 @@ Developers have a few different options to customize caching.
 }
 ```
 
-For detailed discussion on configuring shared cache, see [shared-cache](../../features/azure-ai/shared-model-cache.md).
+For detailed discussion on configuring shared cache, see [shared-cache](../../features/shared-model-cache.md).
 
 ## Logging configuration
 
