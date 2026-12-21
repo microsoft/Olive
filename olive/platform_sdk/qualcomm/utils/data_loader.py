@@ -265,8 +265,9 @@ class FileListCommonDataLoader(FileListDataLoader):
         for input_name, input_spec in input_specs.items():
             if input_name in input_data:
                 source_name = input_name
-            elif input_name.strip(":0") in input_data:
-                source_name = input_name.strip(":0")
+            elif input_name.removesuffix(":0") in input_data:
+                # tensorflow style name such as "input:0"
+                source_name = input_name.removesuffix(":0")
             else:
                 raise ValueError(f"Input name {input_name} not found in dataset")
             input_spec["source_name"] = source_name
