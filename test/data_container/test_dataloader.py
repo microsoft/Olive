@@ -59,3 +59,58 @@ def test_llm_augmented_dataloader(tmp_path, use_gqa):
             assert batch["past_key_values.0.key"].shape[2] == (1 if idx % 2 == 0 else 10)
         else:
             assert batch["past_key_values.0.key"].shape[2] == 0
+
+
+def _calibration_reader(num_batches=6):
+    import torch
+
+    from olive.data.component.dataloader import default_calibration_dataloader
+
+    return default_calibration_dataloader([{"input": torch.tensor([float(i)])} for i in range(num_batches)])
+
+
+def _read_values(reader):
+    return [batch["input"].item() for batch in reader]
+
+
+def test_calibration_reader_reads_all_batches_by_default():
+    reader = _calibration_reader()
+    assert _read_values(reader) == [0, 1, 2, 3, 4, 5]
+
+    reader.rewind()
+    assert _read_values(reader) == [0, 1, 2, 3, 4, 5]
+
+
+def test_calibration_reader_honors_range():
+    reader = _calibration_reader()
+    reader.set_range(2, 4)
+    assert _read_values(reader) == [2, 3]
+
+
+@pytest.mark.parametrize(
+    ("ranges", "expected"),
+    [
+        # contiguous strided windows, as requested by onnxruntime's strided calibration
+        ([(0, 2), (2, 4), (4, 6)], [[0, 1], [2, 3], [4, 5]]),
+        # noncontiguous windows, forward and backward
+        ([(4, 6), (1, 3), (3, 4)], [[4, 5], [1, 2], [3]]),
+        # repeated window
+        ([(1, 3), (1, 3)], [[1, 2], [1, 2]]),
+        # window past the end of the data
+        ([(5, 9)], [[5]]),
+    ],
+)
+def test_calibration_reader_honors_successive_ranges(ranges, expected):
+    reader = _calibration_reader()
+    for (start, end), values in zip(ranges, expected):
+        reader.set_range(start, end)
+        assert _read_values(reader) == values
+
+
+def test_calibration_reader_rewind_keeps_end_bound():
+    reader = _calibration_reader()
+    reader.set_range(2, 4)
+    assert _read_values(reader) == [2, 3]
+
+    reader.rewind()
+    assert _read_values(reader) == [0, 1, 2, 3]
