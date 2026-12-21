@@ -731,6 +731,21 @@ def unescaped_str(arg_str):
     return codecs.decode(arg_str, "unicode_escape")
 
 
+def str_to_bool(arg_str):
+    """Parse a boolean command line value such as "true" or "False".
+
+    argparse's ``type=bool`` treats every non-empty string, including "False", as True.
+    """
+    from argparse import ArgumentTypeError
+
+    value = arg_str.strip().lower()
+    if value in ("true", "1", "yes", "y", "on"):
+        return True
+    if value in ("false", "0", "no", "n", "off"):
+        return False
+    raise ArgumentTypeError(f"invalid boolean value: {arg_str!r}, expected true or false")
+
+
 def cleanup_memory():
     """Cleanup memory by running garbage collection and emptying CUDA cache."""
     import torch

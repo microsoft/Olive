@@ -413,6 +413,50 @@ def test_finetune_command(_, mock_run, tmp_path):
     assert mock_run.call_count == 1
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("False", False), ("false", False), ("0", False), ("True", True), ("true", True), ("1", True)],
+)
+@patch("olive.workflows.run")
+@patch("huggingface_hub.repo_exists", return_value=True)
+def test_finetune_command_add_special_tokens(_, mock_run, value, expected, tmp_path):
+    command_args = [
+        "finetune",
+        "-m",
+        "dummy-model-id",
+        "-d",
+        "dummy_dataset",
+        "--text_field",
+        "dummy_text_field",
+        "--add_special_tokens",
+        value,
+        "-o",
+        str(tmp_path / "output_dir"),
+    ]
+
+    cli_main(command_args)
+
+    config = mock_run.call_args[0][0]
+    assert config["data_configs"][0]["pre_process_data_config"]["add_special_tokens"] is expected
+
+
+def test_finetune_command_rejects_invalid_add_special_tokens(tmp_path):
+    command_args = [
+        "finetune",
+        "-m",
+        "dummy-model-id",
+        "-d",
+        "dummy_dataset",
+        "--add_special_tokens",
+        "maybe",
+        "-o",
+        str(tmp_path / "output_dir"),
+    ]
+
+    with pytest.raises(SystemExit):
+        cli_main(command_args)
+
+
 @patch("huggingface_hub.repo_exists", return_value=True)
 def test_optimize_command_test_model_config(_, tmp_path):
     output_dir = tmp_path / "output_dir"

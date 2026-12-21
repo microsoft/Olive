@@ -12,7 +12,7 @@ from typing import ClassVar, Optional
 
 from olive.common.constants import DEFAULT_HF_TASK
 from olive.common.user_module_loader import UserModuleLoader
-from olive.common.utils import hf_repo_exists, set_nested_dict_value, unescaped_str
+from olive.common.utils import hf_repo_exists, set_nested_dict_value, str_to_bool, unescaped_str
 from olive.constants import DiffusersModelVariant
 from olive.hardware.accelerator import AcceleratorSpec
 from olive.hardware.constants import DEVICE_TO_EXECUTION_PROVIDERS
@@ -860,7 +860,7 @@ def add_dataset_options(sub_parser, required=True, include_train=True, include_e
     )
     dataset_group.add_argument(
         "--add_special_tokens",
-        type=bool,
+        type=str_to_bool,
         default=False,
         help="Whether to add special tokens during preprocessing.",
     )
