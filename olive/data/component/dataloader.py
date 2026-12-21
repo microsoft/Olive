@@ -78,23 +78,36 @@ def default_calibration_dataloader(
             self.dataloader = dataloader
             self.io_config = io_config
             self.kwargs = kwargs
-            self.data_iter = iter(self.dataloader)
+            self.data_iter = None
+            # index of the next batch to return
             self.curr_index = 0
+            # number of batches consumed from data_iter
+            self.iter_index = 0
+            # exclusive end of the requested range, 0 means unbounded
             self.end_index = 0
 
         def __len__(self):
             return len(self.dataloader)
 
+        def _seek(self):
+            """Position data_iter so that its next batch is the one at curr_index."""
+            if self.data_iter is None or self.iter_index > self.curr_index:
+                self.data_iter = iter(self.dataloader)
+                self.iter_index = 0
+            while self.iter_index < self.curr_index:
+                next(self.data_iter)
+                self.iter_index += 1
+
         def get_next(self):
             if self.end_index > 0 and self.curr_index >= self.end_index:
                 return None
-            if self.data_iter is None:
-                self.data_iter = iter(self.dataloader)
             try:
+                self._seek()
                 batch = next(self.data_iter)
-                self.curr_index += 1
             except StopIteration:
                 return None
+            self.iter_index += 1
+            self.curr_index += 1
             if isinstance(batch, (list, tuple)):
                 # [input, label] or (input, label)
                 batch = batch[0]
@@ -112,7 +125,10 @@ def default_calibration_dataloader(
             self.end_index = end_index
 
         def rewind(self):
+            # restart from the first batch, the end bound set by set_range stays in effect
             self.data_iter = None
+            self.iter_index = 0
+            self.curr_index = 0
 
     if model_path and io_config:
         # there is no overhead for non-llm models
