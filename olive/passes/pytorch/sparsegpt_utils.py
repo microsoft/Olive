@@ -21,7 +21,12 @@ supported_models = ("bloom", "gpt2", "gpt_neox", "llama", "opt")
 
 # additional inputs to the layers for each model type
 # all model types are expected to have "input_ids" and "attention_mask"
-additional_inputs = {"bloom": ["alibi"], "gpt_neox": ["position_ids"]}
+# newer transformers versions compute the rotary embeddings once in the model and pass them to every layer
+additional_inputs = {
+    "bloom": ["alibi"],
+    "gpt_neox": ["position_ids", "position_embeddings"],
+    "llama": ["position_ids", "position_embeddings"],
+}
 
 
 def get_layer_submodules(module, submodule_types=None, layer_name_filter=None, name=""):
@@ -134,9 +139,8 @@ def catch_layer_inputs(model_wrapper, dataloader, device, num_samples=None):
     if "cuda" in str(device):
         torch.cuda.empty_cache()
 
-    extras = {}
-    for input_name in additional_input:
-        extras[input_name] = cache[input_name]
+    # only pass the inputs the model provided, older transformers versions may not accept all of them
+    extras = {input_name: cache[input_name] for input_name in additional_input if cache[input_name] is not None}
 
     return inputs, cache["attention_mask"], extras
 
