@@ -9,6 +9,10 @@
 [![Documentation](https://img.shields.io/website/https/microsoft.github.io/Olive?down_color=red&down_message=offline&up_message=online)](https://microsoft.github.io/Olive/)
 
 ## AI Model Optimization Toolkit for the ONNX Runtime
+
+<p align="center">
+  <b>English</b> · <a href="https://github.com/microsoft/Olive/blob/main/README.zh.md">简体中文</a>
+</p>
 </div>
 
 Given a model and targeted hardware, Olive (abbreviation of **O**nnx **LIVE**) composes the best suitable optimization techniques to output the most efficient ONNX model(s) for inferencing on the cloud or edge, while taking a set of constraints such as accuracy and latency into consideration.
@@ -130,7 +134,7 @@ Licensed under the [MIT](./LICENSE) License.
 
 ## Pipeline Status
 
-[![Build Status](https://dev.azure.com/aiinfra/PublicPackages/_apis/build/status%2FOlive%20CI?label=Olive-CI)](https://dev.azure.com/aiinfra/PublicPackages/_build/latest?definitionId=1240)
+[![Olive CPU CI](https://github.com/microsoft/Olive/actions/workflows/olive-cpu-ci.yml/badge.svg?branch=main)](https://github.com/microsoft/Olive/actions/workflows/olive-cpu-ci.yml)
 [![Build Status](https://dev.azure.com/aiinfra/PublicPackages/_apis/build/status%2FOlive-ORT-Nightly?label=Olive-ORT-Nightly)](https://dev.azure.com/aiinfra/PublicPackages/_build/latest?definitionId=1279)
 
 

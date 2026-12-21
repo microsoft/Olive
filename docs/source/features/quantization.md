@@ -300,6 +300,29 @@ The existing algorithms compute quantization parameters for eight unsigned codes
 (`0` through `7`). Symmetric INT3 uses the implicit zero point `4`; asymmetric
 quantization stores per-group zero points. Scales remain floating-point.
 
+Unsigned symmetric INT3 RTN retains the existing scale-selection policy:
+`scale = max(abs(weight)) / 3.5` over each quantization group, including group
+sizes 32, 64, and 128. All-zero groups retain the existing scale `1 / 3.5` and
+code `4`. Scales are stored in the weight dtype, and quantization uses promoted
+arithmetic, rounding the quotient before adding the integer zero point.
+
+When `WeightQuantizer.find_qparams` automatically computes parameters for unsigned
+symmetric INT3, it rejects non-finite weights or scales, and a scale that rounds
+to zero for a nonzero group, regardless of group size. Nonzero subnormal stored
+scales remain allowed, with their existing dtype-rounding limitations. This is
+a producer-validation policy: it fails explicitly rather than silently clamping
+a zero-rounded scale to the minimum positive value. Its scope is intentionally
+limited to unsigned symmetric INT3; other widths and modes retain their existing
+behavior, rather than broadening this change to their error-handling policies.
+Consumers of `find_qparams`, including `fake_quantize`, inherit these checks.
+They do not apply when `QuantTensor.from_float` receives both scales and zero
+points from the caller, so they are not universal INT3 or checkpoint validation.
+
+The ORT QMoE encoding/dequantization mapping is `(code - 4) * scale`, subject
+to its supported layouts, shapes, dtypes, and valid scales. Runtime compatibility
+does not dictate the producer's scale-selection or fail-fast validation policy.
+Packing compatibility alone does not enable the ONNX export paths described below.
+
 ```json
 {
     "type": "Rtn",
@@ -465,7 +488,7 @@ Olive consolidates Quark quantization into a single pass called `QuarkQuantizati
 - **ONNX models** (`ONNXModelHandler`) are quantized through the `quark.onnx` API. This path supports static and dynamic quantization, a wide range of data types (Int8/UInt8, Int16/UInt16, BFP16, MX), and advanced algorithms such as CLE, SmoothQuant, GPTQ, AdaRound, AdaQuant, and BiasCorrection.
 - **HuggingFace PyTorch models** (`HfModelHandler`) are quantized through the `quark.torch` API for LLMs, supporting schemes such as `uint4_wo_128`, `int4_wo_128`, `int8`, `fp8`, and `mxfp4`, with AWQ/GPTQ/SmoothQuant/rotation algorithms and export to HF safetensors, ONNX, or GGUF formats.
 
-`QuarkQuantization` requires `amd-quark>=0.12`.
+`QuarkQuantization` requires `amd-quark>=0.13`.
 
 Please refer to [QuarkQuantization](quark_quantization) for more details about the pass and its config parameters.
 
