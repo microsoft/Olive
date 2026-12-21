@@ -10,7 +10,7 @@ from test.utils import get_wikitext_data_config
 
 def test_sparsegpt(tmp_path):
     # setup
-    model_name = "sshleifer/tiny-gpt2"
+    model_name = "hf-internal-testing/tiny-random-LlamaForCausalLM"
     task = "text-generation"
     input_model = HfModelHandler(model_path=model_name, task=task)
     config = {"sparsity": [2, 4], "data_config": get_wikitext_data_config(model_name)}
