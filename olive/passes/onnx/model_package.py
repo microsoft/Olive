@@ -339,8 +339,6 @@ class ORTModelPackage(Pass):
         device = config.device or str(self.accelerator_spec.accelerator_type).lower()
         existing_package = Path(config.existing_package_path)
         output_root = Path(output_model_path)
-        # no shared asset is staged when no variant is added, so none is required
-        asset_model_path = self._get_asset_model_path(model, config) if sources else None
 
         output_root.mkdir(parents=True, exist_ok=True)
         edit_path = None if config.in_place else output_root / existing_package.name
@@ -354,6 +352,8 @@ class ORTModelPackage(Pass):
                 raise ValueError(f"Variants {replaced} already exist in component {component!r}.")
             if config.on_existing_variant == ConflictPolicy.SKIP:
                 variant_names = {i: n for i, n in variant_names.items() if n not in replaced}
+            # resolve the shared asset only once conflicts are filtered: none is needed when no variant is written
+            asset_model_path = self._get_asset_model_path(model, config) if variant_names else None
             # a replaced variant keeps its weights folder option, so only new variants need a weights source
             existing = [info.variant(component, name) for name in variant_names.values()]
             keeps_weights_folder = all(

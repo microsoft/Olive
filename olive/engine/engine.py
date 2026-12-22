@@ -5,6 +5,7 @@
 import json
 import logging
 import time
+import uuid
 from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import datetime
@@ -691,6 +692,9 @@ class Engine:
         cacheable = p.is_cacheable()
         if not cacheable:
             logger.info("Pass %s:%s is not cacheable with this config, running it.", pass_name, pass_type_name)
+            # A fresh id per run: downstream run and evaluation cache entries are keyed by this id, so reusing the
+            # config-derived id would return results computed from an earlier run's output.
+            output_model_id = hash_dict({"model_id": output_model_id, "run": uuid.uuid4().hex})[:8]
         run_cache = self.cache.load_run_from_model_id(output_model_id) if cacheable else None
         if run_cache:
             logger.debug("Loading model from cache ...")

@@ -423,9 +423,13 @@ class OliveCache:
             model_json_config = model_json["config"]
             model_attributes = model_json_config.get("model_attributes") or {}
 
-            if model_attributes.get("keep_component_paths"):
+            if model_attributes.get("keep_component_paths") and self._paths_outside_cache(
+                component["config"].get("model_path") for component in model_json_config["model_components"]
+            ):
                 # The components live at a user-owned location outside the cache (for example a package edited in
-                # place). Reference them where they are instead of copying them into the output directory.
+                # place). Reference them where they are instead of copying them into the output directory. A later
+                # pass can inherit the attribute but write new components into the cache; those are copied below,
+                # since referencing them would break the output once the cache is cleared.
                 model_json = self._save_additional_files(model_json, actual_output_dir)
             elif model_attributes.get("no_flatten"):
                 # Preserve directory structure for packages whose components live
@@ -729,6 +733,11 @@ class OliveCache:
 
         return model_json, local_resource_names
 
+    def _paths_outside_cache(self, paths) -> bool:
+        """Whether every path is set and lies outside the cache directory."""
+        cache_root = Path(self.dirs.cache_dir).resolve()
+        return all(path and not Path(path).resolve().is_relative_to(cache_root) for path in paths)
+
     def _save_additional_files(self, model_json: dict, output_dir: Path) -> dict:
         # Copy "additional files" to the model folder
         # we only have additional files for onnx models so saving to "model" is safe
@@ -741,7 +750,11 @@ class OliveCache:
             additional_files[i] = str(dst_filepath)
 
             if not dst_filepath.exists():
-                shutil.copy(str(src_filepath), str(dst_filepath))
+                # additional files can be directories, such as a tokenizer folder carried forward by a pass
+                if Path(src_filepath).is_dir():
+                    shutil.copytree(str(src_filepath), str(dst_filepath))
+                else:
+                    shutil.copy(str(src_filepath), str(dst_filepath))
 
         if additional_files:
             model_json["config"]["model_attributes"]["additional_files"] = additional_files

@@ -652,6 +652,17 @@ def test_run_for_config_does_not_stage_shared_asset_when_all_variants_skipped(tm
     assert not (tmp_path / "out" / "m.ortpackage" / "shared_assets").exists()
 
 
+def test_run_for_config_does_not_require_shared_asset_source_when_all_variants_skipped(tmp_path, native_model_package):
+    package_root, _ = build_package(tmp_path / "pkg", {"m.cpu_A": 2.0})
+    # create_shared_asset is left at its default, and the input has no source_model_path
+    model = _runnable_composite(tmp_path / "compiled", {"A": 5.0})
+    p = _cpu_pass({"existing_package_path": str(package_root), "on_existing_variant": "skip"})
+
+    result = p.run(model, str(tmp_path / "out"))
+
+    assert result.model_component_names == ["m.cpu_A"]
+
+
 def test_run_for_config_omits_variant_without_model_file_from_output(tmp_path, native_model_package):
     package_root, _ = build_package(tmp_path / "pkg", {"m.cpu_A": 2.0})
     manifest = json.loads((package_root / "manifest.json").read_text())

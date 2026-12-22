@@ -546,6 +546,26 @@ class TestEngine:
         assert MetricResult.model_validate(result_data).to_json() == workflow_output.get_input_model_metrics()
 
     @patch("olive.systems.local.LocalSystem")
+    def test_run_pass_runs_again_with_new_output_model_id_when_pass_is_not_cacheable(
+        self, mock_local_system_init, tmp_path
+    ):
+        mock_local_system = MagicMock()
+        mock_local_system.system_type = SystemType.Local
+        mock_local_system.run_pass.return_value = get_onnx_model_config()
+        mock_local_system_init.return_value = mock_local_system
+        engine = Engine(cache_config={"cache_dir": tmp_path}, search_strategy=None)
+        engine.register(OnnxConversion, config={"use_dynamo_exporter": True})
+
+        with patch.object(OnnxConversion, "is_cacheable", return_value=False):
+            for _ in range(2):
+                engine.run(get_pytorch_model_config(), DEFAULT_CPU_ACCELERATOR, output_dir=tmp_path / "out")
+
+        # each run executes the pass and writes to its own model id, so downstream cache entries are not reused
+        assert mock_local_system.run_pass.call_count == 2
+        output_paths = {call.args[2] for call in mock_local_system.run_pass.call_args_list}
+        assert len(output_paths) == 2
+
+    @patch("olive.systems.local.LocalSystem")
     @patch("onnxruntime.get_available_providers")
     def test_pass_cache(self, mock_get_available_providers, mock_local_system_init, tmpdir):
         # setup

@@ -514,6 +514,59 @@ class TestCache:
             str(user_dir.resolve() / "genai_config.json")
         ]
 
+    def _save_keep_component_paths_model(self, cache, component_dir: Path, additional_files: list, output_dir: Path):
+        # the composite root holds the component, as in a pass output
+        model_root = component_dir.parent
+        model_json = {
+            "type": "compositemodel",
+            "config": {
+                "model_path": str(model_root),
+                "model_component_names": ["variant"],
+                "model_components": [
+                    {"type": "onnxmodel", "config": {"model_path": str(component_dir), "onnx_file_name": "model.onnx"}}
+                ],
+                "model_attributes": {
+                    "no_flatten": True,
+                    "keep_component_paths": True,
+                    "additional_files": [str(f) for f in additional_files],
+                },
+            },
+        }
+        with cache.get_model_json_path("composite_model").open("w") as f:
+            json.dump(model_json, f)
+        return cache.save_model("composite_model", output_dir, True)
+
+    def test_save_model_copies_directory_additional_files_when_keep_component_paths_set(self, tmp_path):
+        cache = CacheConfig(cache_dir=tmp_path / "cache").create_cache()
+        component_dir = tmp_path / "user" / "my.ortpackage" / "variant"
+        component_dir.mkdir(parents=True)
+        (component_dir / "model.onnx").write_text("model")
+        tokenizer_dir = tmp_path / "carried" / "tokenizer"
+        tokenizer_dir.mkdir(parents=True)
+        (tokenizer_dir / "vocab.json").write_text("{}")
+        output_dir = tmp_path / "out"
+
+        output_json = self._save_keep_component_paths_model(cache, component_dir, [tokenizer_dir], output_dir)
+
+        assert (output_dir / "tokenizer" / "vocab.json").read_text() == "{}"
+        assert output_json["config"]["model_attributes"]["additional_files"] == [
+            str(output_dir.resolve() / "tokenizer")
+        ]
+
+    def test_save_model_copies_components_when_keep_component_paths_set_but_component_is_in_cache(self, tmp_path):
+        cache = CacheConfig(cache_dir=tmp_path / "cache").create_cache()
+        # a later pass inherited keep_component_paths but wrote its component into the cache
+        component_dir = cache.get_cache_dir() / "runs" / "later_pass" / "models" / "variant"
+        component_dir.mkdir(parents=True)
+        (component_dir / "model.onnx").write_text("model")
+        output_dir = tmp_path / "out"
+
+        output_json = self._save_keep_component_paths_model(cache, component_dir, [], output_dir)
+
+        saved_path = Path(output_json["config"]["model_components"][0]["config"]["model_path"])
+        assert not saved_path.resolve().is_relative_to(cache.get_cache_dir().resolve())
+        assert (saved_path / "model.onnx").read_text() == "model"
+
 
 class TestSharedCache:
     @pytest.fixture(autouse=True)

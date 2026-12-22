@@ -28,9 +28,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Optional, Union
+from typing import TYPE_CHECKING, Any, Optional, Union
 
-from olive.passes.onnx.model_package import ORTModelPackage
+if TYPE_CHECKING:
+    from olive.passes.onnx.model_package import ORTModelPackage
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,13 @@ DEFAULT_EXTERNAL_INITIALIZERS_OPTION = "session.model_external_initializers_file
 ASSET_STAGING_PREFIX = ".olive-asset-staging-"
 
 _SHARED_ASSET_URI_PATTERN = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def _package_pass() -> type["ORTModelPackage"]:
+    # imported lazily: the ORTModelPackage pass module imports this module
+    from olive.passes.onnx.model_package import ORTModelPackage
+
+    return ORTModelPackage
 
 
 @dataclass(frozen=True)
@@ -223,7 +231,7 @@ class ORTModelPackageEditor:
         if self._asset_staging is None:
             # stage on the package's volume so weights are hard-linked rather than copied
             self._asset_staging = Path(tempfile.mkdtemp(prefix=ASSET_STAGING_PREFIX, dir=self._root))
-        return ORTModelPackage._add_shared_asset(
+        return _package_pass()._add_shared_asset(
             model_path, self._package, Path(tempfile.mkdtemp(dir=self._asset_staging))
         )
 
@@ -235,6 +243,8 @@ class ORTModelPackageEditor:
         compatibility string is always read from the new model. The files of its old directory, except the old model
         and its sidecars, are carried over to the new directory, so paths the kept namespaces hold stay valid.
         """
+        # the name becomes a directory inside the package, so it must not escape it
+        _package_pass()._require_single_path_component(source.variant_name, "Variant name")
         model_path = Path(source.model_path)
         info = self.info()
         existing = info.variant(component, source.variant_name)
@@ -242,10 +252,10 @@ class ORTModelPackageEditor:
         # Copy into a new directory, so the live variant's files stay untouched until the commit switches over.
         variant_dir = self._new_variant_dir(info, component, source.variant_name)
         try:
-            ORTModelPackage._copy_variant(model_path, variant_dir / model_path.name)
+            _package_pass()._copy_variant(model_path, variant_dir / model_path.name)
             if existing is not None:
                 self._carry_over_variant_files(info, existing, variant_dir)
-            compatibility_string = ORTModelPackage._read_compat(variant_dir / model_path.name, source.ep)
+            compatibility_string = _package_pass()._read_compat(variant_dir / model_path.name, source.ep)
         except BaseException:
             shutil.rmtree(variant_dir, ignore_errors=True)
             raise
@@ -257,13 +267,13 @@ class ORTModelPackageEditor:
             old_provider_options = {}  # provider options are EP-specific
         session_options = {
             **old_ort_info.get("session_options", {}),
-            **ORTModelPackage._normalize_string_options(source.session_options, "session_options"),
+            **_package_pass()._normalize_string_options(source.session_options, "session_options"),
         }
         if source.shared_asset_uri:
             session_options[source.external_initializers_option] = source.shared_asset_uri
         provider_options = {
             **old_provider_options,
-            **ORTModelPackage._normalize_string_options(source.provider_options, "provider_options"),
+            **_package_pass()._normalize_string_options(source.provider_options, "provider_options"),
         }
         ort_info = {**old_ort_info, "model_file": model_path.name}
         if session_options:
@@ -352,7 +362,7 @@ class ORTModelPackageEditor:
         location = manifest.get("components", {}).get(component)
         if not isinstance(location, str):
             return self._root  # inline component
-        path = (self._root / ORTModelPackage._safe_relative_location(location)).resolve()
+        path = (self._root / _package_pass()._safe_relative_location(location)).resolve()
         return path if path.is_dir() else path.parent
 
     def _carry_over_variant_files(self, info: PackageInfo, existing: VariantInfo, variant_dir: Path) -> None:
@@ -382,7 +392,7 @@ class ORTModelPackageEditor:
                 continue
             dest = variant_dir / src.relative_to(old_dir)
             if not dest.exists():
-                ORTModelPackage._link_or_copy(src, dest)
+                _package_pass()._link_or_copy(src, dest)
 
     @staticmethod
     def _variant_model_files(variant_dir: Path, model_file: Optional[str]) -> set[Path]:
@@ -393,7 +403,7 @@ class ORTModelPackageEditor:
         files = {model_path, *(p.resolve() for p in variant_dir.glob(f"{model_path.stem}*.bin"))}
         if model_path.is_file():
             try:
-                files.update(src.resolve() for _, src in ORTModelPackage._compiled_context_auxiliary_files(model_path))
+                files.update(src.resolve() for _, src in _package_pass()._compiled_context_auxiliary_files(model_path))
             except Exception:
                 logger.warning("Cannot read the sidecars of %s; carrying over every other file.", model_path)
         return files
