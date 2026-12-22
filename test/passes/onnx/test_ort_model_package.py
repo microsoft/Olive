@@ -999,7 +999,7 @@ def test_olive_run_does_not_copy_package_to_default_output_dir_when_in_place(
 
 
 def _original_model(root: Path) -> ONNXModelHandler:
-    """The uncompiled model a remove-only workflow gives as its input; it has no EPContext node."""
+    """Return the uncompiled model a remove-only workflow gives as its input; it has no EPContext node."""
     return ONNXModelHandler(model_path=str(make_runnable_model(root / "orig.onnx", 1.0)))
 
 
