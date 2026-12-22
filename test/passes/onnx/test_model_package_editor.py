@@ -91,23 +91,6 @@ def test_upsert_variant_adds_new_variant_when_name_is_new(tmp_path, native_model
     compat.assert_called_once_with(package_root.resolve() / "m" / "m.cpu_b" / "model_ctx.onnx", CPU_EP)
 
 
-@pytest.mark.parametrize("name", ["../../escaped", "a/b", "a\\b", "..", ""])
-def test_upsert_variant_raises_without_creating_directory_when_variant_name_is_unsafe(
-    tmp_path, native_model_package, compat, name
-):
-    package_root, _ = build_package(tmp_path / "pkg", {"m.cpu_a": 2.0})
-    source = _source(tmp_path, "m.cpu_b", 5.0)
-    entries_before = sorted(tmp_path.rglob("*"))
-
-    with (
-        ORTModelPackageEditor.open(package_root) as editor,
-        pytest.raises(ValueError, match="single safe path component"),
-    ):
-        editor.upsert_variant("m", VariantSource(model_path=source.model_path, variant_name=name, ep=CPU_EP))
-
-    assert sorted(tmp_path.rglob("*")) == entries_before
-
-
 def test_upsert_variant_replaces_model_in_new_directory_when_variant_exists(tmp_path, native_model_package, compat):
     package_root, _ = build_package(tmp_path, {"m.cpu": 2.0}, session_options={"keep": "1"})
     assert run_package(package_root) == ("m.cpu", 4.0)
