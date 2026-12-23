@@ -29,12 +29,14 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, Optional, Union
 
+from olive.common.utils import hardlink_copy_file
 from olive.passes.onnx import model_package_utils
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_EXECUTOR_NAMESPACE = "ort"
 DEFAULT_EXTERNAL_INITIALIZERS_OPTION = "session.model_external_initializers_file_folder_path"
+CONTEXT_FILE_PATH_OPTION = "ep.context_file_path"
 ASSET_STAGING_PREFIX = ".olive-asset-staging-"
 
 _SHARED_ASSET_URI_PATTERN = re.compile(r"sha256:[0-9a-f]{64}")
@@ -63,7 +65,7 @@ def _link_or_copy_package_file(src: str, dst: str) -> str:
     """
     if Path(src).suffix.lower() == ".json":
         return shutil.copy2(src, dst)
-    model_package_utils.link_or_copy(Path(src), Path(dst))
+    hardlink_copy_file(src, dst)
     return dst
 
 
@@ -297,6 +299,13 @@ class ORTModelPackageEditor:
             **old_ort_info.get("session_options", {}),
             **model_package_utils.normalize_string_options(source.session_options, "session_options"),
         }
+        # an inherited context file option that named the replaced model would point at a file prune deletes
+        if (
+            existing is not None
+            and session_options.get(CONTEXT_FILE_PATH_OPTION) == old_ort_info.get("model_file")
+            and CONTEXT_FILE_PATH_OPTION not in source.session_options
+        ):
+            session_options[CONTEXT_FILE_PATH_OPTION] = model_path.name
         if source.shared_asset_uri:
             session_options[source.external_initializers_option] = source.shared_asset_uri
         provider_options = {
@@ -344,7 +353,14 @@ class ORTModelPackageEditor:
         referenced = self._referenced_asset_uris()
         current = self._asset_uris()
         unused = sorted(((self._initial_references | (current - self._initial_assets)) - referenced) & current)
-        self._remove_shared_assets(unused)
+        try:
+            self._remove_shared_assets(unused)
+        except Exception:
+            # the edit is committed and nothing references these assets; failing now would report a failed edit
+            logger.warning(
+                "Committed %s, but could not remove unused shared assets %s.", self._root, unused, exc_info=True
+            )
+            return
         logger.info("Committed %s; removed shared assets: %s", self._root, unused)
 
     # ── internals ──
@@ -447,8 +463,10 @@ class ORTModelPackageEditor:
         else:
             component_dir = self._component_dir(component)
             parent = component_dir / component if component_dir == self._root else component_dir
+        # a variant without an explicit directory resolves to <parent>/<its name>, even if that does not exist yet
+        other_names = {v.name for v in info.components[component] if v.name != variant_name}
         candidate, generation = parent / variant_name, 2
-        while candidate.exists():
+        while candidate.exists() or candidate.name in other_names:
             candidate, generation = parent / f"{variant_name}.r{generation}", generation + 1
         candidate.mkdir(parents=True)
         return candidate.resolve()

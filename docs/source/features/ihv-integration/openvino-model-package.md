@@ -328,8 +328,9 @@ The input must be either all compiled EPContext models or all uncompiled models;
   Otherwise the new variant is added instead of replacing the old one.
 - **Removal rules.** Every variant in `remove_variants` must exist, and each component must keep at least one variant.
 - **Options are merged.** A replaced variant keeps its `session_options` and, if the EP is unchanged, its
-  `provider_options`; the pass options are merged on top. A key cannot be removed this way: remove the variant in one
-  run and add it again in another.
+  `provider_options`; the pass options are merged on top. A kept `ep.context_file_path` that named the replaced model
+  file is updated to the new model file. A key cannot be removed this way: remove the variant in one run and add it
+  again in another.
 - **Weights folder.** With `create_shared_asset: false`, a replaced variant keeps its weights folder option unless
   `session_options` sets it. Olive warns when this happens; if the model was recompiled from updated weights, set
   `create_shared_asset` or the weights folder option so the variant does not read the old weights.

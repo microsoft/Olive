@@ -249,6 +249,29 @@ def test_upsert_variant_points_to_new_shared_asset_and_removes_old_one(tmp_path,
     assert asset_dirs == [new_uri.replace(":", "-")]
 
 
+def test_commit_succeeds_with_warning_when_removing_unused_shared_asset_fails(
+    tmp_path, native_model_package, compat, caplog
+):
+    old_asset = make_runnable_model(tmp_path / "old" / "orig.onnx", 1.0)
+    new_asset = make_runnable_model(tmp_path / "new" / "orig.onnx", 7.0)
+    package_root, old_uri = build_package(tmp_path, {"m.cpu": 2.0}, asset_model=old_asset)
+
+    with ORTModelPackageEditor.open(package_root) as editor:
+        new_uri = editor.add_shared_asset(new_asset)
+        editor.upsert_variant("m", _source(tmp_path, "m.cpu", 5.0, shared_asset_uri=new_uri))
+        with (
+            patch.object(ORTModelPackageEditor, "_remove_shared_assets", side_effect=OSError("locked")),
+            caplog.at_level("WARNING"),
+        ):
+            editor.commit()
+
+    # the edit is committed; only the cleanup of the asset nothing references any more failed
+    assert _manifest_variants(package_root)["m.cpu"]["executor_info"]["ort"]["session_options"] == {
+        WEIGHTS_OPTION: new_uri
+    }
+    assert f"could not remove unused shared assets ['{old_uri}']" in caplog.text
+
+
 def test_add_shared_asset_returns_existing_uri_when_content_is_identical(tmp_path, native_model_package):
     asset = make_runnable_model(tmp_path / "src" / "orig.onnx", 1.0)
     package_root, uri = build_package(tmp_path, {"m.cpu": 2.0}, asset_model=asset)
@@ -427,6 +450,38 @@ def test_remove_variant_succeeds_when_its_directory_is_missing(tmp_path, native_
         editor.remove_variant("m", "m.cpu_c")
         editor.commit()
     assert set(_manifest_variants(package_root)) == {"m.cpu_a", "m.cpu_b"}
+
+
+def test_upsert_variant_points_context_file_option_to_new_model_when_file_name_changes(
+    tmp_path, native_model_package, compat
+):
+    package_root, _ = build_package(
+        tmp_path, {"m.cpu": 2.0}, session_options={"ep.context_file_path": "model_ctx.onnx"}
+    )
+    new_model = make_runnable_model(tmp_path / "compiled" / "new_ctx.onnx", 5.0)
+
+    with ORTModelPackageEditor.open(package_root) as editor:
+        editor.upsert_variant("m", VariantSource(model_path=new_model, variant_name="m.cpu", ep=CPU_EP))
+        editor.commit()
+
+    ort_info = _manifest_variants(package_root)["m.cpu"]["executor_info"]["ort"]
+    assert ort_info["model_file"] == "new_ctx.onnx"
+    assert ort_info["session_options"] == {"ep.context_file_path": "new_ctx.onnx"}
+
+
+def test_upsert_variant_skips_directory_of_declared_variant_without_directory(tmp_path, native_model_package, compat):
+    package_root = _external_component_package(tmp_path)
+    component_file = package_root / "m" / "component.json"
+    component = json.loads(component_file.read_text())
+    # declared without variant_directory, so it resolves to m/v1.r2, which does not exist yet
+    component["variants"]["v1.r2"] = {"ep": CPU_EP, "device": "cpu"}
+    component_file.write_text(json.dumps(component))
+
+    with ORTModelPackageEditor.open(package_root) as editor:
+        editor.upsert_variant("m", _source(tmp_path, "v1", 9.0))
+        editor.commit()
+
+    assert json.loads(component_file.read_text())["variants"]["v1"]["variant_directory"] == "v1.r3"
 
 
 def test_upsert_variant_drops_provider_options_when_ep_changes(tmp_path, native_model_package, compat):
