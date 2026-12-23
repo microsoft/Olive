@@ -1736,6 +1736,39 @@ def test_replace_attention_mask_value(tmp_path):
     assert np.array_equal(outputs[4], expected_output_5)
 
 
+@pytest.mark.parametrize("weight_width", [1, "channels"])
+def test_matmul_add_to_gemm_preserves_expanding_bias(tmp_path, weight_width):
+    # The bias expands the last dimension from 1 to 4, which Add supports but Gemm does not.
+    inputs = [
+        helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 3]),
+        helper.make_tensor_value_info("w", TensorProto.FLOAT, [3, weight_width]),
+    ]
+    nodes = [
+        helper.make_node("MatMul", ["x", "w"], ["z"]),
+        helper.make_node("Add", ["z", "bias"], ["sum"]),
+        helper.make_node("Identity", ["sum"], ["y"]),
+    ]
+    bias = np.arange(4, dtype=np.float32)
+    graph = helper.make_graph(
+        nodes,
+        "expanding_bias",
+        inputs,
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 4])],
+        initializer=[numpy_helper.from_array(bias, "bias")],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 20)], ir_version=10)
+    model_path = tmp_path / "input.onnx"
+    onnx.save(model, model_path)
+    surgery = create_pass_from_dict(
+        GraphSurgeries, {"surgeries": [{"surgeon": "MatMulAddToGemm"}]}, disable_search=True
+    )
+    result = surgery.run(ONNXModelHandler(model_path=str(model_path)), str(tmp_path / "out"))
+    feeds = {"x": np.arange(6, dtype=np.float32).reshape(2, 3), "w": np.ones((3, 1), dtype=np.float32)}
+    expected = InferenceSession(str(model_path), providers=["CPUExecutionProvider"]).run(None, feeds)[0]
+    actual = InferenceSession(result.model_path, providers=["CPUExecutionProvider"]).run(None, feeds)[0]
+    np.testing.assert_array_equal(actual, expected)
+
+
 def test_matmul_add_to_gemm(tmp_path):
     # setup input and output tensors
     input_tensor = helper.make_tensor_value_info("input", TensorProto.FLOAT, [2, 3, 3])
