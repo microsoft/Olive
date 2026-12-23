@@ -107,6 +107,14 @@ class Pass(ABC):
         """
         return True
 
+    def get_cache_fingerprint(self) -> Optional[str]:
+        """Return a fingerprint of external inputs the run reads besides the input model and config, or None.
+
+        It is part of the cache key, so a changed fingerprint is a cache miss. Override when the config points at
+        files whose contents can change while their paths stay the same, such as an existing package to edit.
+        """
+        return None
+
     @classmethod
     def get_config_params(
         cls,

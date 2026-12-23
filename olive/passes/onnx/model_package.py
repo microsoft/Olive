@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Optional, Union
 
 from packaging import version
 
-from olive.common.utils import StrEnumBase
+from olive.common.utils import StrEnumBase, hash_dict
 from olive.hardware.accelerator import AcceleratorSpec
 from olive.model import CompositeModelHandler, ONNXModelHandler
 from olive.passes import Pass
@@ -190,6 +190,24 @@ class ORTModelPackage(Pass):
     def is_cacheable(self) -> bool:
         # an in-place edit changes the existing package, outside the pass output, so a cache hit would skip it
         return not self.config.in_place
+
+    def get_cache_fingerprint(self) -> Optional[str]:
+        """Fingerprint the existing package, so editing a changed package at the same path is a cache miss.
+
+        Uses each file's relative path, size and modification time rather than its contents, so weight files of
+        several GB are not read.
+        """
+        if not self.config.existing_package_path:
+            return None
+        root = Path(self.config.existing_package_path)
+        if not root.is_dir():
+            return None  # the run reports the missing package
+        entries = []
+        for path in sorted(root.rglob("*")):
+            if path.is_file():
+                stat = path.stat()
+                entries.append([path.relative_to(root).as_posix(), stat.st_size, stat.st_mtime_ns])
+        return hash_dict({"files": entries})
 
     def _run_for_config(
         self,
@@ -361,6 +379,19 @@ class ORTModelPackage(Pass):
                 for v in existing
             )
             self._check_weights_source(model, config, asset_model_path, session_options, keeps_weights_folder)
+            if not config.create_shared_asset and not session_options.get(config.external_initializers_option):
+                kept = {
+                    v.name: v.ort_info["session_options"][config.external_initializers_option]
+                    for v in existing
+                    if v is not None and v.ort_info.get("session_options", {}).get(config.external_initializers_option)
+                }
+                if kept:
+                    logger.warning(
+                        "Replaced variants keep their weights folders %s. If the models were recompiled from updated"
+                        " weights, set create_shared_asset or session_options[%r] so they do not read the old ones.",
+                        kept,
+                        config.external_initializers_option,
+                    )
 
             shared_asset_uri = None
             if config.create_shared_asset and variant_names:
@@ -458,8 +489,10 @@ class ORTModelPackage(Pass):
                 " input that is not an EPContext model only removes variants and is not added; provide only"
                 " EPContext models to add variants, or only the original model to remove variants."
             )
-        logger.info(
-            "The input model is not an EPContext model, so no variants are added; removing %s.", remove_variants
+        logger.warning(
+            "The input model is not an EPContext model, so no variants are added and only %s are removed. To add"
+            " variants, compile the model first (for example with EPContextBinaryGenerator).",
+            remove_variants,
         )
         return {}
 

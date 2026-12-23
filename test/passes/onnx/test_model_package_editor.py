@@ -5,7 +5,6 @@
 # pylint: disable=protected-access,redefined-outer-name
 import json
 import shutil
-import stat
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -68,6 +67,19 @@ def test_info_lists_variants(tmp_path, native_model_package):
     assert variant.ort_info["session_options"] == {WEIGHTS_OPTION: uri}
 
 
+def test_open_raises_before_editing_when_model_package_lacks_required_methods(tmp_path, native_model_package):
+    package_root, _ = build_package(tmp_path, {"m.cpu_a": 2.0})
+    copy_root = tmp_path / "copy"
+
+    with (
+        patch("olive.passes.onnx.model_package_editor._REQUIRED_MODEL_PACKAGE_METHODS", ("commit", "missing_method")),
+        pytest.raises(RuntimeError, match="missing_method"),
+    ):
+        ORTModelPackageEditor.open(package_root, output_path=copy_root)
+
+    assert not copy_root.exists()
+
+
 def test_open_raises_when_path_is_not_a_package(tmp_path, native_model_package):
     with pytest.raises(FileNotFoundError, match=r"no manifest\.json"):
         ORTModelPackageEditor.open(tmp_path)
@@ -89,6 +101,23 @@ def test_upsert_variant_adds_new_variant_when_name_is_new(tmp_path, native_model
     assert variant["executor_info"]["ort"] == {"model_file": "model_ctx.onnx", "session_options": {"k": "v"}}
     assert (package_root / "m" / "m.cpu_b" / "model_ctx_ep.bin").is_file()
     compat.assert_called_once_with(package_root.resolve() / "m" / "m.cpu_b" / "model_ctx.onnx", CPU_EP)
+
+
+@pytest.mark.parametrize("name", ["../../escaped", "a/b", "a\\b", "..", ""])
+def test_upsert_variant_raises_without_creating_directory_when_variant_name_is_unsafe(
+    tmp_path, native_model_package, compat, name
+):
+    package_root, _ = build_package(tmp_path / "pkg", {"m.cpu_a": 2.0})
+    source = _source(tmp_path, "m.cpu_b", 5.0)
+    entries_before = sorted(tmp_path.rglob("*"))
+
+    with (
+        ORTModelPackageEditor.open(package_root) as editor,
+        pytest.raises(ValueError, match="single safe path component"),
+    ):
+        editor.upsert_variant("m", VariantSource(model_path=source.model_path, variant_name=name, ep=CPU_EP))
+
+    assert sorted(tmp_path.rglob("*")) == entries_before
 
 
 def test_upsert_variant_replaces_model_in_new_directory_when_variant_exists(tmp_path, native_model_package, compat):
@@ -300,19 +329,30 @@ def _external_component_package(root: Path) -> Path:
     return package_root
 
 
+class _CommitWritesThenFails:
+    """Wrap an ORT ModelPackage so commit writes its files and then fails, like a failed manifest.json write."""
+
+    def __init__(self, package):
+        self._package = package
+
+    def __getattr__(self, name):
+        return getattr(self._package, name)
+
+    def commit(self):
+        self._package.commit()
+        raise OSError("simulated manifest.json write failure")
+
+
 def test_commit_failure_keeps_staged_dirs_referenced_by_external_component(tmp_path, native_model_package, compat):
     package_root = _external_component_package(tmp_path)
-    manifest = package_root / "manifest.json"
 
     with ORTModelPackageEditor.open(package_root) as editor:
         editor.upsert_variant("m", _source(tmp_path, "v1", 9.0))
-        # ORT writes component.json before manifest.json; a failing manifest write leaves component.json updated
-        manifest.chmod(stat.S_IREAD)
-        try:
-            with pytest.raises((RuntimeError, OSError)):
-                editor.commit()
-        finally:
-            manifest.chmod(stat.S_IREAD | stat.S_IWRITE)
+        # ORT writes component.json before manifest.json, so a failing manifest write leaves component.json updated.
+        # Simulated, since a read-only manifest.json does not stop the write on every platform.
+        editor._package = _CommitWritesThenFails(editor._package)
+        with pytest.raises(OSError, match="simulated"):
+            editor.commit()
 
     component = json.loads((package_root / "m" / "component.json").read_text())
     assert (package_root / "m" / component["variants"]["v1"]["variant_directory"]).is_dir()

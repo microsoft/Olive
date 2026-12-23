@@ -303,7 +303,8 @@ To add models that are already compiled, use only `ORTModelPackage` and pass the
 ### Remove a device
 
 Skip `EPContextBinaryGenerator` and use the original (uncompiled) model as `input_model`. Nothing is added, and the
-variants in `remove_variants` are removed:
+variants in `remove_variants` are removed. Olive logs a warning when this happens, so an accidentally uncompiled input
+is easy to spot:
 
 ```json
 {
@@ -326,9 +327,16 @@ The input must be either all compiled EPContext models or all uncompiled models;
 - **Variant names must match.** Use the same `package_name` and `variant_name_template` that created the package.
   Otherwise the new variant is added instead of replacing the old one.
 - **Removal rules.** Every variant in `remove_variants` must exist, and each component must keep at least one variant.
+- **Options are merged.** A replaced variant keeps its `session_options` and, if the EP is unchanged, its
+  `provider_options`; the pass options are merged on top. A key cannot be removed this way: remove the variant in one
+  run and add it again in another.
+- **Weights folder.** With `create_shared_asset: false`, a replaced variant keeps its weights folder option unless
+  `session_options` sets it. Olive warns when this happens; if the model was recompiled from updated weights, set
+  `create_shared_asset` or the weights folder option so the variant does not read the old weights.
 - **In place.** Files of replaced and removed variants are deleted, and changes are saved only at the end of the pass,
-  so a failed run leaves the package as it was. Runs are never cached. Back up the package first, and do not edit it
-  while an application has it loaded.
-- **Not in place.** Olive caches the run by `existing_package_path`, not by the package contents, so set
-  `"clean_cache": true` in `engine` if the package changed. Do not set `engine.output_dir` to the folder that contains
+  so a failed run leaves the package as it was. Runs are never cached: each run adds a new model entry to the Olive
+  cache that is not reused, and every pass after it runs again. Back up the package first, and do not edit it while an
+  application has it loaded.
+- **Not in place.** The cache key includes a fingerprint of the package (the path, size and modification time of each
+  file), so the pass runs again when the package changes. Do not set `engine.output_dir` to the folder that contains
   the package, because the edited copy would be merged over it and leave replaced or removed variants behind.

@@ -4,6 +4,7 @@
 # --------------------------------------------------------------------------
 # pylint: disable=protected-access,redefined-outer-name
 import json
+import shutil
 from pathlib import Path
 from unittest.mock import patch
 
@@ -628,6 +629,18 @@ def test_run_for_config_rejects_new_weightless_variant_without_weights_folder(tm
     assert not (tmp_path / "out" / "m.ortpackage").exists()
 
 
+def test_run_for_config_warns_when_replaced_variant_keeps_weights_folder(tmp_path, native_model_package, caplog):
+    source = _make_model(tmp_path / "src" / "model.onnx")
+    package_root, _ = build_package(tmp_path / "pkg", {"m.cpu_A": 2.0}, session_options={WEIGHTS_OPTION: "w"})
+    model = _runnable_composite(tmp_path / "compiled", {"A": 5.0}, source_model=source)
+    p = _cpu_pass({"existing_package_path": str(package_root), "create_shared_asset": False})
+
+    with patch.object(ORTModelPackage, "_read_compat", return_value=""), caplog.at_level("WARNING"):
+        p.run(model, str(tmp_path / "out"))
+
+    assert "keep their weights folders {'m.cpu_A': 'w'}" in caplog.text
+
+
 def test_run_for_config_keeps_weights_folder_when_replacing_weightless_variant(tmp_path, native_model_package):
     source = _make_model(tmp_path / "src" / "model.onnx")
     package_root, _ = build_package(tmp_path / "pkg", {"m.cpu_A": 2.0}, session_options={WEIGHTS_OPTION: "w"})
@@ -928,6 +941,20 @@ def test_is_cacheable_returns_false_only_when_in_place(tmp_path, in_place, expec
     assert p.is_cacheable() is expected
 
 
+def test_get_cache_fingerprint_returns_none_without_existing_package_path(tmp_path):
+    assert _cpu_pass({}).get_cache_fingerprint() is None
+
+
+def test_get_cache_fingerprint_changes_when_existing_package_changes(tmp_path, native_model_package):
+    package_root, _ = build_package(tmp_path / "pkg", {"m.cpu_A": 2.0})
+    p = _cpu_pass({"existing_package_path": str(package_root)})
+    before = p.get_cache_fingerprint()
+
+    assert p.get_cache_fingerprint() == before
+    (package_root / "m" / "extra.txt").write_text("new file")
+    assert p.get_cache_fingerprint() != before
+
+
 def _in_place_workflow(package_root: Path, compiled: Path, cache_dir: Path, output_dir: Path = None) -> dict:
     engine = {"search_strategy": False, "evaluate_input_model": False, "cache_dir": str(cache_dir)}
     if output_dir is not None:
@@ -1006,6 +1033,28 @@ def test_olive_run_does_not_copy_package_to_default_output_dir_when_in_place(
     assert (workdir / "model_config.json").is_file()
 
 
+def test_olive_run_edits_changed_package_again_when_rerun_in_copy_mode_with_same_config(tmp_path, native_model_package):
+    from olive.workflows import run as olive_run
+
+    package_root, _ = build_package(tmp_path / "pkg", {"m.cpu_A": 2.0})
+    make_runnable_model(tmp_path / "compiled" / "A" / "model_ctx.onnx", 5.0)
+
+    outputs = []
+    for run in range(2):
+        if run == 1:
+            # the package at the same path changes between the runs
+            shutil.rmtree(package_root)
+            build_package(tmp_path / "pkg", {"m.cpu_A": 2.0, "m.cpu_B": 3.0})
+        config = _in_place_workflow(package_root, tmp_path / "compiled", tmp_path / "cache", tmp_path / f"out{run}")
+        config["passes"]["package"]["in_place"] = False
+        with patch.object(ORTModelPackage, "_read_compat", return_value=""):
+            olive_run(config)
+        outputs.append(set(_variants(tmp_path / f"out{run}" / "m.ortpackage")))
+
+    # the second run is not a cache hit for the old package, so its output has the new variant
+    assert outputs == [{"m.cpu_A"}, {"m.cpu_A", "m.cpu_B"}]
+
+
 # ─── remove only (input is not an EPContext model) ───────────────────────────
 
 
@@ -1027,6 +1076,18 @@ def test_run_for_config_only_removes_variant_when_input_is_not_ep_context_model_
     assert _package_entries(package_root) == {"manifest.json", "m", "m/m.cpu_B"}
     assert result.model_component_names == ["m.cpu_B"]
     assert run_package(package_root) == ("m.cpu_B", 6.0)
+
+
+def test_run_for_config_warns_when_input_is_not_ep_context_model_and_only_removes(
+    tmp_path, native_model_package, caplog
+):
+    package_root, _ = build_package(tmp_path / "pkg", {"m.cpu_A": 2.0, "m.cpu_B": 3.0})
+    p = _cpu_pass({"existing_package_path": str(package_root), "remove_variants": ["m.cpu_A"]})
+
+    with caplog.at_level("WARNING"):
+        p.run(_original_model(tmp_path / "src"), str(tmp_path / "out"))
+
+    assert "not an EPContext model, so no variants are added" in caplog.text
 
 
 def test_run_for_config_raises_when_remove_variants_would_remove_last_variant(tmp_path, native_model_package):

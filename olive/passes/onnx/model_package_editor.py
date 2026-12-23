@@ -39,6 +39,20 @@ DEFAULT_EXTERNAL_INITIALIZERS_OPTION = "session.model_external_initializers_file
 ASSET_STAGING_PREFIX = ".olive-asset-staging-"
 
 _SHARED_ASSET_URI_PATTERN = re.compile(r"sha256:[0-9a-f]{64}")
+# ModelPackage methods the editor calls; checked on open so a build without them fails before any edit
+_REQUIRED_MODEL_PACKAGE_METHODS = (
+    "add_shared_asset",
+    "close",
+    "commit",
+    "get_component_json",
+    "get_info",
+    "get_variant_json",
+    "open",
+    "prune",
+    "remove_shared_asset",
+    "remove_variant",
+    "set_variant",
+)
 
 
 @dataclass(frozen=True)
@@ -126,6 +140,12 @@ class ORTModelPackageEditor:
         """
         import onnxruntime as ort
 
+        missing = [name for name in _REQUIRED_MODEL_PACKAGE_METHODS if not hasattr(ort.ModelPackage, name)]
+        if missing:
+            raise RuntimeError(
+                f"This ONNX Runtime build ({ort.__version__}) lacks the ModelPackage methods {missing} needed to edit"
+                " a package."
+            )
         source_root = Path(package_root).resolve()
         if not (source_root / "manifest.json").is_file():
             raise FileNotFoundError(f"Not an ONNX Runtime model package (no manifest.json): {source_root}")
@@ -235,6 +255,8 @@ class ORTModelPackageEditor:
         compatibility string is always read from the new model. The files of its old directory, except the old model
         and its sidecars, are carried over to the new directory, so paths the kept namespaces hold stay valid.
         """
+        # the name becomes a directory inside the package, so it must not escape it
+        ORTModelPackage._require_single_path_component(source.variant_name, "Variant name")
         model_path = Path(source.model_path)
         info = self.info()
         existing = info.variant(component, source.variant_name)

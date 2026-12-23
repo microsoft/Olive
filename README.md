@@ -120,8 +120,6 @@ Olive can package optimized output models, along with their run configurations a
 ## 🎓 Learn more
 
 - [Documentation](https://microsoft.github.io/Olive)
-- [Model Packaging](./docs/source/how-to/configure-workflows/model-packaging.md)
-- [OpenVINO Model Package](./docs/source/features/ihv-integration/openvino-model-package.md)
 - [Recipes](https://github.com/microsoft/olive-recipes)
 
 ## Data/Telemetry
