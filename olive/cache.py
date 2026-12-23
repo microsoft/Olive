@@ -984,6 +984,12 @@ class SharedCache:
     ) -> None:
         target_dir = output_model_path / prefix if prefix else output_model_path
         resolved_target_dir = target_dir.resolve()
+        # an existing symlink at the prefix folder could redirect the downloads outside the output folder
+        if not resolved_target_dir.is_relative_to(output_model_path.resolve()):
+            raise ValueError(
+                f"Download directory {target_dir} resolves outside of the output directory {output_model_path}."
+                " Refusing to download to it."
+            )
         for blob in blob_list:
             relative_name = blob.name[len(directory_prefix) + 1 :]
             # resolve once and download to the resolved path so that ".." segments can't create directories

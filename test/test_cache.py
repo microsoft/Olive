@@ -725,3 +725,23 @@ class TestSharedCache:
         expected_path = output_dir / "model" / "model.onnx"
         mock_download_blob.assert_called_once_with(ANY, expected_path)
         assert downloaded_config.config["model_path"] == str(expected_path)
+
+    @pytest.mark.parametrize("prefix", ["adapter", "additional_files"])
+    @patch("olive.cache.AzureContainerClientFactory.download_blob")
+    def test_download_blob_list_rejects_prefix_symlink_outside_output_dir(self, mock_download_blob, prefix, tmp_path):
+        # setup
+        output_dir = tmp_path / "output"
+        outside_dir = tmp_path / "outside"
+        output_dir.mkdir()
+        outside_dir.mkdir()
+        try:
+            (output_dir / prefix).symlink_to(outside_dir, target_is_directory=True)
+        except OSError:
+            pytest.skip("Creating symlinks is not permitted in this environment")
+        blob = MagicMock()
+        blob.name = f"model_id/model/{prefix}/config.json"
+
+        # execute and assert
+        with pytest.raises(ValueError, match="resolves outside of the output directory"):
+            self.shared_cache._download_blob_list([blob], f"model_id/model/{prefix}", output_dir, prefix=prefix)
+        mock_download_blob.assert_not_called()
