@@ -273,17 +273,65 @@ class TestDockerSystem:
             (("engine", "cache_dir"), True),
             (("engine", "cache_dir", 0), True),
             (("engine", "cache_config", "cache_dir"), True),
+            (("engine", "cache_config", "cache_dir", 0), True),
             (("input_model", "config", "model_path"), False),
-            (("data_configs", 0, "load_dataset_config", "data_dir"), False),
             (("engine",), False),
             (("passes", "lora", "training_args", "output_dir"), True),
             (("passes", "lora", "training_args", "logging_dir"), True),
             (("engine", "evaluator", "metrics", 0, "sample_log_dir"), True),
-            (("passes", "lora", "train_data_config", "load_dataset_config", "data_dir"), False),
+            (("passes", "check", 0, "config", "report_output_dir"), True),
+            (("passes", "lora", 0, "config", "class_data_dir"), True),
+            # a pass can have the name of a writable field
+            (("passes", "output_dir", 0, "config", "user_script"), False),
         ],
     )
     def test_is_writable_resource(self, resource_key, expected):
-        assert DockerSystem._is_writable_resource(resource_key) == expected
+        assert DockerSystem._is_writable_resource(resource_key, {}) == expected
+
+    @pytest.mark.parametrize(
+        ("container_type", "expected"), [("ImageDataContainer", True), ("HuggingfaceContainer", False), (None, False)]
+    )
+    def test_is_writable_resource_data_dir(self, container_type, expected):
+        data_config = {"type": container_type, "load_dataset_config": {"data_dir": "images", "user_script": "a.py"}}
+        config = {"data_configs": [data_config], "passes": {"lora": [{"config": {"train_data_config": data_config}}]}}
+
+        for prefix in [("data_configs", 0), ("passes", "lora", 0, "config", "train_data_config")]:
+            key = (*prefix, "load_dataset_config")
+            assert DockerSystem._is_writable_resource((*key, "data_dir"), config) == expected
+            assert not DockerSystem._is_writable_resource((*key, "user_script"), config)
+
+    @patch("olive.systems.docker.docker_system.docker.from_env")
+    def test_runner_and_config_are_shadowed_inside_writable_dir(self, mock_from_env, tmp_path):
+        mock_from_env.return_value = MagicMock()
+        docker_config = self.get_default_docker_config()
+        docker_system = DockerSystem(
+            image_name=docker_config.image_name,
+            build_context_path=docker_config.build_context_path,
+            dockerfile=docker_config.dockerfile,
+            work_dir=docker_config.work_dir,
+        )
+        # e.g. running from an editable checkout with the default output dir
+        output_dir = tmp_path / "repo"
+        runner_path = output_dir / "olive" / "workflow_runner.py"
+        tmp_dir = output_dir / "tmp"
+        runner_path.parent.mkdir(parents=True)
+        tmp_dir.mkdir()
+        run_config = MagicMock()
+
+        with (
+            patch.object(docker_system, "_get_runner_script_path", return_value=runner_path),
+            patch.object(
+                docker_system, "_prepare_container_config", return_value={"engine": {"output_dir": str(output_dir)}}
+            ),
+            patch.object(docker_system, "_get_device", return_value=None),
+            patch.object(docker_system, "_run_container") as mock_run_container,
+        ):
+            docker_system._run_workflow(run_config, str(tmp_dir))
+
+        volumes = mock_run_container.call_args[0][1]
+        output_container_path = docker_system.work_dir / output_dir.name
+        assert f"{runner_path}:{output_container_path / 'olive' / 'workflow_runner.py'}:ro" in volumes
+        assert f"{tmp_dir / 'config.json'}:{output_container_path / 'tmp' / 'config.json'}:ro" in volumes
 
     @patch("olive.systems.docker.docker_system.docker.from_env")
     def test_config_and_runner_mounts_are_read_only(self, mock_from_env, tmp_path):
