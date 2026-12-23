@@ -4157,3 +4157,90 @@ def test_unstack_gathered_matmul_weights_skips_overridable_defaults(overridable,
     matmul = next(node for node in output_model_def.graph.node if node.op_type == "MatMul")
     assert matmul.input[1] == "w1"
     assert {node.name for node in output_model_def.graph.node} == {"Gather1", "Squeeze1", "MatMul1"}
+
+
+@pytest.mark.parametrize("stacked_in_branch", [False, True])
+def test_unstack_gathered_matmul_weights_rewrites_nested_graphs(stacked_in_branch, tmp_path):
+    weights = np.arange(2 * 3 * 4, dtype=np.float32).reshape(2, 3, 4)
+    weight_initializers = [
+        numpy_helper.from_array(weights, "W_all"),
+        numpy_helper.from_array(np.array(0, dtype=np.int64), "idx"),
+    ]
+    then_branch = helper.make_graph(
+        nodes=[
+            helper.make_node("Gather", ["W_all", "idx"], ["w"], name="Gather", axis=0),
+            helper.make_node("MatMul", ["x", "w"], ["then_y"], name="MatMul"),
+        ],
+        name="then_branch",
+        inputs=[],
+        outputs=[helper.make_tensor_value_info("then_y", TensorProto.FLOAT, [1, 4])],
+        initializer=weight_initializers if stacked_in_branch else [],
+    )
+    else_branch = helper.make_graph(
+        nodes=[
+            # uses the name the expert-0 initializer would get
+            helper.make_node("ReduceSum", ["x"], ["W_all_0"], name="ReduceSum", keepdims=1),
+            helper.make_node("Expand", ["W_all_0", "out_shape"], ["else_y"], name="Expand"),
+        ],
+        name="else_branch",
+        inputs=[],
+        outputs=[helper.make_tensor_value_info("else_y", TensorProto.FLOAT, [1, 4])],
+        initializer=[numpy_helper.from_array(np.array([1, 4], dtype=np.int64), "out_shape")],
+    )
+    graph = helper.make_graph(
+        nodes=[helper.make_node("If", ["cond"], ["y"], name="If", then_branch=then_branch, else_branch=else_branch)],
+        name="NestedExpert",
+        inputs=[
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 3]),
+            helper.make_tensor_value_info("cond", TensorProto.BOOL, []),
+        ],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+        initializer=[] if stacked_in_branch else weight_initializers,
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model.ir_version = 9
+
+    output_model = _run_unstack_surgery(model, tmp_path)
+    output_model_def = output_model.load_model()
+    onnx.checker.check_model(output_model_def)
+
+    branches = {attr.name: attr.g for attr in output_model_def.graph.node[0].attribute}
+    assert [node.op_type for node in branches["then_branch"].node] == ["MatMul"]
+    owner = branches["then_branch"] if stacked_in_branch else output_model_def.graph
+    initializers = {init.name: numpy_helper.to_array(init) for init in owner.initializer}
+    weight_name = branches["then_branch"].node[0].input[1]
+    assert weight_name != "W_all_0"
+    assert "W_all" not in initializers
+    np.testing.assert_array_equal(initializers[weight_name], weights[0])
+
+    x = np.ones((1, 3), dtype=np.float32)
+    session = InferenceSession(output_model.model_path, providers=["CPUExecutionProvider"])
+    np.testing.assert_allclose(session.run(None, {"x": x, "cond": np.array(True)})[0], x @ weights[0])
+    np.testing.assert_allclose(session.run(None, {"x": x, "cond": np.array(False)})[0], np.full((1, 4), 3.0))
+
+
+def test_unstack_gathered_matmul_weights_does_not_retain_stacked_buffer():
+    from olive.passes.onnx.graph_surgeries import UnstackGatheredMatMulWeights
+
+    weights = np.arange(2 * 3 * 4, dtype=np.float32).reshape(2, 3, 4)
+    graph = helper.make_graph(
+        nodes=[
+            helper.make_node("Gather", ["W_all", "idx"], ["w"], name="Gather", axis=0),
+            helper.make_node("MatMul", ["x", "w"], ["y"], name="MatMul"),
+        ],
+        name="SingleExpert",
+        inputs=[helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 3])],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+        initializer=[
+            numpy_helper.from_array(weights, "W_all"),
+            numpy_helper.from_array(np.array(1, dtype=np.int64), "idx"),
+        ],
+    )
+    model = ir.from_proto(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)]))
+
+    model = UnstackGatheredMatMulWeights().call_ir(model)
+
+    matmul = next(node for node in model.graph if node.op_type == "MatMul")
+    array = matmul.inputs[1].const_value.numpy()
+    assert array.base is None
+    np.testing.assert_array_equal(array, weights[1])

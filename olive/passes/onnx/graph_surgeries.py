@@ -3593,7 +3593,8 @@ class UnstackGatheredMatMulWeights(Surgeon):
     left without consumers are removed.
 
     Only constant indices on axis 0 are rewritten. MatMuls whose expert index is computed at
-    runtime are left unchanged.
+    runtime are left unchanged. Nested graphs (``If``/``Loop`` bodies) are rewritten too; each
+    new initializer is added to the graph that owns the stacked initializer.
 
     When to use:
         Run **before** ``OnnxKQuantQuantization`` (or another weight-only MatMul quantizer)
@@ -3601,17 +3602,18 @@ class UnstackGatheredMatMulWeights(Surgeon):
     """
 
     def call_ir(self, model: ir.Model) -> ir.Model:
-        graph = model.graph
-        unstacked_weights: dict[tuple[str, int], ir.Value] = {}
-        # all values share one namespace (see _unique_value_name); collect it once since a model can have
-        # thousands of experts
-        taken_names = set(graph.initializers)
-        taken_names.update(value.name for value in graph.inputs if value.name)
-        taken_names.update(value.name for value in graph.outputs if value.name)
-        for graph_node in graph:
-            taken_names.update(output.name for output in graph_node.outputs if output.name)
+        nodes = list(model.graph.all_nodes())
+        unstacked_weights: dict[tuple[ir.Value, int], ir.Value] = {}
+        # nested graphs can't shadow outer names, so names must be unique across all graphs; collect them once
+        # since a model can have thousands of experts
+        taken_names = set()
+        for graph in (model.graph, *model.graph.subgraphs()):
+            taken_names.update(graph.initializers)
+            taken_names.update(value.name for value in (*graph.inputs, *graph.outputs) if value.name)
+        for node in nodes:
+            taken_names.update(output.name for output in node.outputs if output.name)
         rewritten = 0
-        for node in list(graph):
+        for node in nodes:
             if node.op_type != "MatMul" or node.domain not in ("", "ai.onnx") or len(node.inputs) != 2:
                 continue
             weight = node.inputs[1]
@@ -3623,19 +3625,25 @@ class UnstackGatheredMatMulWeights(Surgeon):
                 continue
             stacked, index = gathered
 
-            key = (stacked.name, index)
+            key = (stacked, index)
             if key not in unstacked_weights:
                 name = self._get_unique_name(taken_names, f"{stacked.name}_{index}")
                 taken_names.add(name)
-                array = np.ascontiguousarray(stacked.const_value.numpy()[index])
+                # copy so that the initializer doesn't keep the buffer of the whole stack alive
+                array = stacked.const_value.numpy()[index].copy()
                 value = ir.Value(name=name, const_value=ir.tensor(array, name=name))
-                graph.register_initializer(value)
+                # the graph owning the stacked weight is visible from every node that can use it
+                stacked.graph.register_initializer(value)
                 unstacked_weights[key] = value
             node.replace_input_with(1, unstacked_weights[key])
             rewritten += 1
 
         if rewritten:
             RemoveUnusedNodesPass()(model)
+            # RemoveUnusedNodesPass only removes unused initializers from the main graph
+            for stacked in {stacked for stacked, _ in unstacked_weights}:
+                if stacked.is_initializer() and not stacked.uses() and not stacked.is_graph_output():
+                    del stacked.graph.initializers[stacked.name]
             logger.debug("Unstacked %d gathered MatMul weights into %d initializers", rewritten, len(unstacked_weights))
         return model
 
