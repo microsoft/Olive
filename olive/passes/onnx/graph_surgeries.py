@@ -1780,6 +1780,13 @@ class MatMulAddToGemm(Surgeon):
             if bias_input is None or bias_shape is None or len(bias_shape) != 1:
                 continue
 
+            # Add can expand a singleton MatMul output column; Gemm can only broadcast its bias.
+            width = matmul_input_shapes[1][-1]
+            bias_width = bias_shape[0]
+            same_symbol = isinstance(width, ir.SymbolicDim) and width.value is not None and width == bias_width
+            if bias_width != 1 and not same_symbol and (not isinstance(width, int) or width == 1):
+                continue
+
             gemm_name = ProtoSurgeon.create_new_name(matmul_name, "MatMul", "Gemm")
             gemm_inputs = [*matmul_inputs, bias_input]
 
