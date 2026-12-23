@@ -5,6 +5,7 @@
 import json
 import logging
 import time
+import uuid
 from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import datetime
@@ -687,8 +688,17 @@ class Engine:
 
         # load run from cache if it exists
         run_accel = None if p.is_accelerator_agnostic(accelerator_spec) else accelerator_spec
-        output_model_id = self.cache.get_output_model_id(pass_type_name, pass_config, input_model_id, run_accel)
-        run_cache = self.cache.load_run_from_model_id(output_model_id)
+        cacheable = p.is_cacheable()
+        fingerprint = p.get_cache_fingerprint() if cacheable else None
+        # the fingerprint of external inputs is part of the cache key, so changed inputs are a cache miss
+        run_pass_config = {**pass_config, "cache_fingerprint": fingerprint} if fingerprint else pass_config
+        output_model_id = self.cache.get_output_model_id(pass_type_name, run_pass_config, input_model_id, run_accel)
+        if not cacheable:
+            logger.info("Pass %s:%s is not cacheable with this config, running it.", pass_name, pass_type_name)
+            # A fresh id per run: downstream run and evaluation cache entries are keyed by this id, so reusing the
+            # config-derived id would return results computed from an earlier run's output.
+            output_model_id = hash_dict({"model_id": output_model_id, "run": uuid.uuid4().hex})[:8]
+        run_cache = self.cache.load_run_from_model_id(output_model_id) if cacheable else None
         if run_cache:
             logger.debug("Loading model from cache ...")
             output_model_config = self._load_model(output_model_id)
@@ -741,8 +751,9 @@ class Engine:
         # cache model
         self._cache_model(output_model_id, output_model_config)
 
-        # cache run
-        self.cache.cache_run(pass_type_name, pass_config, input_model_id, output_model_id, run_accel)
+        # cache run; the model is cached regardless, since the footprint and the final output read it by id
+        if cacheable:
+            self.cache.cache_run(pass_type_name, run_pass_config, input_model_id, output_model_id, run_accel)
 
         # footprint model and run
         self.footprint.record(

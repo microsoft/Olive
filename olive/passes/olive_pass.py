@@ -99,6 +99,22 @@ class Pass(ABC):
         """
         return True
 
+    def is_cacheable(self) -> bool:
+        """Whether a run of the pass with its config can be reused from the cache instead of running again.
+
+        The default value is True. Override to return False when the run has side effects outside the output model
+        path, such as editing user files in place, which a cache hit would silently skip.
+        """
+        return True
+
+    def get_cache_fingerprint(self) -> Optional[str]:
+        """Return a fingerprint of external inputs the run reads besides the input model and config, or None.
+
+        It is part of the cache key, so a changed fingerprint is a cache miss. Override when the config points at
+        files whose contents can change while their paths stay the same, such as an existing package to edit.
+        """
+        return None
+
     @classmethod
     def get_config_params(
         cls,

@@ -113,6 +113,10 @@ The ONNX Runtime (ORT) is a fast and light-weight cross-platform inference engin
 
 The sample chat app to run is found as [model-chat.py](https://github.com/microsoft/onnxruntime-genai/blob/main/examples/python/model-chat.py) in the [onnxruntime-genai](https://github.com/microsoft/onnxruntime-genai/) Github repository.
 
+## 📦 Model Packaging
+
+Olive can package optimized output models, along with their run configurations and inference settings, for deployment. For details on packaging types and the generated output layout, see the [model packaging guide](./docs/source/how-to/configure-workflows/model-packaging.md). For building an ONNX Runtime `.ortpackage` with OpenVINO, see the [OpenVINO model package guide](./docs/source/features/ihv-integration/openvino-model-package.md).
+
 ## 🎓 Learn more
 
 - [Documentation](https://microsoft.github.io/Olive)
