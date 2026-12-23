@@ -30,6 +30,19 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Names of the config fields holding resources the workflow writes to.
+# Every other resource is an input and is mounted read-only, except for image datasets (see _is_writable_resource).
+WRITABLE_RESOURCE_KEY_NAMES = frozenset(
+    {
+        "output_dir",  # engine output, also Trainer output dir in pass training args
+        "cache_dir",  # engine cache
+        "logging_dir",  # Trainer logging dir in pass training args
+        "sample_log_dir",  # evaluator metric sample logs
+        "report_output_dir",  # OnnxDiscrepancyCheck reports
+        "class_data_dir",  # diffusion LoRA generates missing class images here
+    }
+)
+
 
 class DockerSystem(OliveSystem):
     system_type = SystemType.Docker
@@ -122,7 +135,12 @@ class DockerSystem(OliveSystem):
         container_config = self._prepare_container_config(run_config)
 
         # Mount workflow resources
-        container_config = self._mount_workflow_config(container_config, volumes)
+        # the runner script and the config file must not be writable through a writable directory containing them either
+        container_config = self._mount_workflow_config(
+            container_config,
+            volumes,
+            read_only_paths=[self._get_runner_script_path(), self._get_config_file_path(tmp_dir)],
+        )
 
         # Create and mount config file
         config_path, config_mount = self._create_config_mount(tmp_dir, container_config)
@@ -169,26 +187,71 @@ class DockerSystem(OliveSystem):
         config: dict,
         volumes: list[str],
         ignore_keys: Optional[list[str]] = None,
+        read_only_paths: Optional[list[Path]] = None,
     ) -> dict:
-        """Mount workflow resources and update config paths."""
+        """Mount workflow resources and update config paths.
+
+        :param config: The workflow config.
+        :param volumes: List of volume mounts, the resource mounts are added to it.
+        :param ignore_keys: Config keys to ignore when searching for resources.
+        :param read_only_paths: Host paths mounted read-only elsewhere that must also be protected when they are
+            located inside a writable directory.
+        :return: The config with the resource paths replaced by their container paths.
+        """
         config_copy = copy.deepcopy(config)
         ignore_keys = ignore_keys or ["systems", "evaluators"]
 
         # Find and mount all resources
         all_resources = find_all_resources(config_copy, ignore_keys=ignore_keys)
+        writable_mounts = []
+        input_mounts = list(read_only_paths or [])
         for resource_key, resource_path in all_resources.items():
             # Create container path
-            container_path = str(self.work_dir / Path(resource_path.get_path()).name)
+            host_path = resource_path.get_path()
+            container_path = str(self.work_dir / Path(host_path).name)
 
-            # Add volume mount
-            mount_string = f"{resource_path.get_path()}:{container_path}"
-            volumes.append(mount_string)
+            # Add volume mount, inputs are read-only so the container cannot modify user supplied resources
+            if self._is_writable_resource(resource_key, config):
+                volumes.append(f"{host_path}:{container_path}")
+                writable_mounts.append((Path(host_path).resolve(), container_path))
+            else:
+                volumes.append(f"{host_path}:{container_path}:ro")
+                input_mounts.append(host_path)
 
             # Update config with container path
             set_nested_dict_value(config_copy, resource_key, container_path)
 
+        # An input located inside a writable directory (e.g. under the default output dir, the working directory)
+        # would still be writable through that directory's mount. Bind it read-only at its nested location too so
+        # the read-only mount shadows the writable view.
+        for host_path in input_mounts:
+            resolved_host_path = Path(host_path).resolve()
+            for writable_host_path, writable_container_path in writable_mounts:
+                if resolved_host_path != writable_host_path and resolved_host_path.is_relative_to(writable_host_path):
+                    nested_container_path = Path(writable_container_path) / resolved_host_path.relative_to(
+                        writable_host_path
+                    )
+                    volumes.append(f"{host_path}:{nested_container_path}:ro")
+
         logger.debug("Container config: %s", config_copy)
         return config_copy
+
+    @staticmethod
+    def _is_writable_resource(resource_key: tuple, config: dict) -> bool:
+        """Check whether the resource at the given config key is written to by the workflow."""
+        # list values (e.g. cache_dir: [...]) end with an index, the field name is the last non-index key
+        field_name = next((key for key in reversed(resource_key) if not isinstance(key, int)), None)
+        if field_name in WRITABLE_RESOURCE_KEY_NAMES:
+            return True
+        if field_name != "data_dir":
+            return False
+
+        # image preprocessing writes captions, tags and resized images next to the original images
+        for key in resource_key:
+            config = config[key]
+            if isinstance(config, dict) and str(config.get("type")).lower() == "imagedatacontainer":
+                return True
+        return False
 
     def _run_container(
         self,
@@ -283,22 +346,29 @@ class DockerSystem(OliveSystem):
     def _create_config_mount(self, tmp_dir: str, config: dict) -> tuple[str, str]:
         """Create mount for config file."""
         # Save config to temporary file
-        config_file_path = Path(tmp_dir) / "config.json"
+        config_file_path = self._get_config_file_path(tmp_dir)
         with config_file_path.open("w") as f:
             json.dump(config, f, indent=4)
 
         # Create mount string
         container_path = str(self.work_dir / "config.json")
-        mount_string = f"{config_file_path}:{container_path}"
+        mount_string = f"{config_file_path}:{container_path}:ro"
         return container_path, mount_string
 
     def _create_runner_script_mount(self) -> tuple[str, str]:
         """Create mount for runner script."""
-        runner_script_name = "workflow_runner.py"
-        container_path = str(self.work_dir / runner_script_name)
-        host_path = Path(__file__).resolve().parent / runner_script_name
-        mount_string = f"{host_path}:{container_path}"
+        host_path = self._get_runner_script_path()
+        container_path = str(self.work_dir / host_path.name)
+        mount_string = f"{host_path}:{container_path}:ro"
         return container_path, mount_string
+
+    @staticmethod
+    def _get_config_file_path(tmp_dir: str) -> Path:
+        return Path(tmp_dir) / "config.json"
+
+    @staticmethod
+    def _get_runner_script_path() -> Path:
+        return Path(__file__).resolve().parent / "workflow_runner.py"
 
     @staticmethod
     def _get_huggingface_token() -> Optional[str]:
