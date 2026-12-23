@@ -18,11 +18,9 @@ package itself.
 
 import json
 import logging
-import os
-import shutil
 import tempfile
-from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import TYPE_CHECKING, Optional, Union
+from pathlib import Path
+from typing import Optional, Union
 
 from packaging import version
 
@@ -30,10 +28,14 @@ from olive.common.utils import StrEnumBase, hash_dict
 from olive.hardware.accelerator import AcceleratorSpec
 from olive.model import CompositeModelHandler, ONNXModelHandler
 from olive.passes import Pass
+from olive.passes.onnx import model_package_utils
+from olive.passes.onnx.model_package_editor import (
+    DEFAULT_EXECUTOR_NAMESPACE,
+    ORTModelPackageEditor,
+    PackageInfo,
+    VariantSource,
+)
 from olive.passes.pass_config import BasePassConfig, ParamCategory, PassConfigParam
-
-if TYPE_CHECKING:
-    from olive.passes.onnx.model_package_editor import PackageInfo
 
 logger = logging.getLogger(__name__)
 
@@ -239,14 +241,14 @@ class ORTModelPackage(Pass):
 
         asset_model_path = self._get_asset_model_path(model, config)
         package_name = config.package_name or (asset_model_path or next(iter(sources.values()))).stem
-        self._require_single_path_component(package_name, "package_name")
+        model_package_utils.require_single_path_component(package_name, "package_name")
         package_dir_name = f"{package_name}{config.package_suffix}"
-        self._require_single_path_component(package_dir_name, "package_name + package_suffix")
+        model_package_utils.require_single_path_component(package_dir_name, "package_name + package_suffix")
 
         variant_names = self._variant_names(config.variant_name_template, package_name, device, sources)
 
-        session_options = self._normalize_string_options(config.session_options, "session_options")
-        provider_options = self._normalize_string_options(config.provider_options, "provider_options")
+        session_options = model_package_utils.normalize_string_options(config.session_options, "session_options")
+        provider_options = model_package_utils.normalize_string_options(config.provider_options, "provider_options")
         self._check_weights_source(model, config, asset_model_path, session_options)
 
         logger.info("Building package '%s' for variants %s", package_name, list(variant_names.values()))
@@ -270,7 +272,9 @@ class ORTModelPackage(Pass):
                 package.set_component_inline(package_name, json.dumps({"variants": {}}))
                 shared_asset_uri = None
                 if config.create_shared_asset:
-                    shared_asset_uri = self._add_shared_asset(asset_model_path, package, staging_root / "asset")
+                    shared_asset_uri = model_package_utils.add_shared_asset(
+                        asset_model_path, package, staging_root / "asset"
+                    )
                     logger.info("Shared asset: %s", shared_asset_uri)
 
                 variants = []
@@ -278,12 +282,12 @@ class ORTModelPackage(Pass):
                     variant_name = variant_names[variant_id]
                     variant_dir = staged_package / package_name / variant_name
                     variant_dir.mkdir(parents=True, exist_ok=True)
-                    self._copy_variant(source_path, variant_dir / source_path.name)
+                    model_package_utils.copy_variant(source_path, variant_dir / source_path.name)
                     variants.append(
                         {
                             "variant_name": variant_name,
                             "model_file": source_path.name,
-                            "compat_string": self._read_compat(source_path, ep_name),
+                            "compat_string": model_package_utils.read_compat(source_path, ep_name),
                         }
                     )
                 self._add_variants(
@@ -340,19 +344,13 @@ class ORTModelPackage(Pass):
         ``model_path`` is the pass output directory, so nothing Olive writes next to the model (carried-forward
         additional files) ends up inside the package and the final output step does not copy the package.
         """
-        from olive.passes.onnx.model_package_editor import (
-            DEFAULT_EXECUTOR_NAMESPACE,
-            ORTModelPackageEditor,
-            VariantSource,
-        )
-
         if config.executor_namespace != DEFAULT_EXECUTOR_NAMESPACE:
             raise ValueError(
                 f"existing_package_path only supports executor_namespace '{DEFAULT_EXECUTOR_NAMESPACE}', got"
                 f" {config.executor_namespace!r}."
             )
-        session_options = self._normalize_string_options(config.session_options, "session_options")
-        provider_options = self._normalize_string_options(config.provider_options, "provider_options")
+        session_options = model_package_utils.normalize_string_options(config.session_options, "session_options")
+        provider_options = model_package_utils.normalize_string_options(config.provider_options, "provider_options")
         ep_name = str(self.accelerator_spec.execution_provider)
         device = config.device or str(self.accelerator_spec.accelerator_type).lower()
         existing_package = Path(config.existing_package_path)
@@ -421,7 +419,7 @@ class ORTModelPackage(Pass):
     @staticmethod
     def _package_model_handler(
         model: Union[ONNXModelHandler, CompositeModelHandler],
-        info: "PackageInfo",
+        info: PackageInfo,
         component: str,
         output_root: Path,
         in_place: bool = False,
@@ -451,7 +449,7 @@ class ORTModelPackage(Pass):
 
     @staticmethod
     def _check_remove_variants(
-        info: "PackageInfo", component: str, variant_names: dict[str, str], remove_variants: Optional[list[str]]
+        info: PackageInfo, component: str, variant_names: dict[str, str], remove_variants: Optional[list[str]]
     ) -> list[str]:
         """Validate ``remove_variants`` before anything is copied, and return it without duplicates."""
         remove_variants = list(dict.fromkeys(remove_variants or []))
@@ -501,10 +499,10 @@ class ORTModelPackage(Pass):
         import onnx
 
         model = onnx.load(str(model_path), load_external_data=False)
-        return any(node.op_type == "EPContext" for node in cls._all_nodes(model.graph, onnx))
+        return any(node.op_type == "EPContext" for node in model_package_utils.all_nodes(model.graph, onnx))
 
     @staticmethod
-    def _select_component(info: "PackageInfo", package_name: Optional[str]) -> str:
+    def _select_component(info: PackageInfo, package_name: Optional[str]) -> str:
         if package_name:
             if package_name not in info.components:
                 raise ValueError(
@@ -526,7 +524,7 @@ class ORTModelPackage(Pass):
         if len(set(variant_names.values())) != len(variant_names):
             raise ValueError(f"variant_name_template produced duplicate variant names: {list(variant_names.values())}.")
         for variant_name in variant_names.values():
-            cls._require_single_path_component(variant_name, "Generated variant name")
+            model_package_utils.require_single_path_component(variant_name, "Generated variant name")
         return variant_names
 
     @staticmethod
@@ -544,7 +542,7 @@ class ORTModelPackage(Pass):
         if config.create_shared_asset:
             return
         weights_model_path = asset_model_path or (model.model_attributes or {}).get("source_model_path")
-        if not weights_model_path or not ORTModelPackage._external_data_files(Path(weights_model_path)):
+        if not weights_model_path or not model_package_utils.external_data_files(Path(weights_model_path)):
             return
         if keeps_weights_folder or session_options.get(config.external_initializers_option):
             return
@@ -562,39 +560,6 @@ class ORTModelPackage(Pass):
             raise ValueError(
                 f"Invalid variant_name_template {template!r}: {e!r}. Available fields: package_name, device, variant."
             ) from e
-
-    @staticmethod
-    def _normalize_string_options(options: Optional[dict], option_name: str) -> dict[str, str]:
-        """Convert options to the string -> string map required by ORT's executor_info.ort schema.
-
-        ORT accepts any JSON at package commit but rejects non-string session_options/provider_options values when it
-        loads the package, so convert scalars here (booleans as '1'/'0', the ORT config convention) and reject
-        everything else.
-        """
-        normalized = {}
-        for key, value in (options or {}).items():
-            if isinstance(value, bool):
-                normalized[str(key)] = str(int(value))
-            elif isinstance(value, (str, int, float)):
-                normalized[str(key)] = str(value)
-            else:
-                raise ValueError(
-                    f"{option_name}[{key!r}] must be a string, number or boolean, got {type(value).__name__}."
-                )
-        return normalized
-
-    @staticmethod
-    def _require_single_path_component(value: str, description: str) -> None:
-        """Reject names that are empty, '.'/'..', or contain a path separator (POSIX or Windows)."""
-        normalized = value.replace("\\", "/")
-        if (
-            not value
-            or "\x00" in value
-            or normalized in {".", ".."}
-            or PurePosixPath(normalized).name != normalized
-            or PureWindowsPath(value).name != value
-        ):
-            raise ValueError(f"{description} must be a single safe path component: {value!r}.")
 
     @staticmethod
     def _get_variant_sources(model: Union[ONNXModelHandler, CompositeModelHandler]) -> dict[str, Path]:
@@ -637,163 +602,6 @@ class ORTModelPackage(Pass):
         # Compare the release segment so dev/rc builds of the minimum version are accepted.
         if version.parse(ort_version).release < _MINIMUM_ORT_VERSION.release:
             raise RuntimeError(f"ORTModelPackage requires ONNX Runtime >= {_MINIMUM_ORT_VERSION}; found {ort_version}.")
-
-    @classmethod
-    def _copy_variant(cls, source_ctx: Path, output_ctx: Path) -> None:
-        cls._copy_preserving_location(source_ctx, output_ctx)
-        for rel, src in cls._compiled_context_auxiliary_files(source_ctx):
-            cls._copy_preserving_location(src, output_ctx.parent / rel)
-
-    @classmethod
-    def _compiled_context_auxiliary_files(cls, ctx_model_path: Path) -> list[tuple[str, Path]]:
-        # Preserve conventional sidecars while also honoring explicit EPContext references.
-        files: dict[str, Path] = {}
-        for path in ctx_model_path.parent.glob(f"{ctx_model_path.stem}*.bin"):
-            location = cls._safe_relative_location(path.name)
-            source = cls._resolve_source_within_directory(ctx_model_path.parent, location, ctx_model_path)
-            cls._add_asset_entry(files, location, source)
-        for location, src in cls._ep_context_binary_files(ctx_model_path):
-            cls._add_asset_entry(files, location, src)
-        for location, src in cls._external_data_files(ctx_model_path):
-            cls._add_asset_entry(files, location, src)
-        return list(files.items())
-
-    @classmethod
-    def _ep_context_binary_files(cls, ctx_model_path: Path) -> list[tuple[str, Path]]:
-        """Return validated non-embedded EPContext binary references from an ONNX model."""
-        import onnx
-
-        model = onnx.load(str(ctx_model_path), load_external_data=False)
-        files: dict[str, Path] = {}
-        for node in cls._all_nodes(model.graph, onnx):
-            if node.op_type != "EPContext":
-                continue
-            attributes = {attribute.name: onnx.helper.get_attribute_value(attribute) for attribute in node.attribute}
-            location = attributes.get("ep_cache_context")
-            # the EPContext schema defaults embed_mode to 1 (ep_cache_context holds the binary, not a path)
-            if not location or attributes.get("embed_mode", 1):
-                continue
-            if isinstance(location, bytes):
-                location = location.decode("utf-8")
-            safe_location = cls._safe_relative_location(location)
-            source = cls._resolve_source_within_directory(ctx_model_path.parent, safe_location, ctx_model_path)
-            cls._add_asset_entry(files, safe_location, source)
-        return list(files.items())
-
-    @classmethod
-    def _all_nodes(cls, graph, onnx):
-        for node in graph.node:
-            yield node
-            for attribute in node.attribute:
-                if attribute.type == onnx.AttributeProto.GRAPH:
-                    yield from cls._all_nodes(attribute.g, onnx)
-                elif attribute.type == onnx.AttributeProto.GRAPHS:
-                    for subgraph in attribute.graphs:
-                        yield from cls._all_nodes(subgraph, onnx)
-
-    @staticmethod
-    def _read_compat(ctx_model_path: Path, ep_name: str) -> str:
-        import onnxruntime as ort
-
-        # Prefer the public API; as of ORT 1.32 it is only bound in the pybind module (ORT's own tests import it from
-        # there too), so fall back to it until `onnxruntime` re-exports the function.
-        from onnxruntime.capi import _pybind_state as ort_pybind
-
-        get_compat = getattr(ort, "get_compatibility_info_from_model", None) or getattr(
-            ort_pybind, "get_compatibility_info_from_model", None
-        )
-        if not callable(get_compat):
-            raise RuntimeError(
-                "This ONNX Runtime build does not provide get_compatibility_info_from_model, which ORTModelPackage"
-                " needs to record each variant's compatibility string."
-            )
-        # pylint cannot narrow getattr(..., None) through the callable() check above
-        return get_compat(str(ctx_model_path), ep_name) or ""  # pylint: disable=not-callable
-
-    @classmethod
-    def _add_shared_asset(cls, model_path: Path, package, asset_dir: Path) -> str:
-        # Keep the model filename and each external-data file's recorded relative location.
-        entries: dict[str, Path] = {model_path.name: model_path}
-        for location, src in cls._external_data_files(model_path):
-            cls._add_asset_entry(entries, location, src)
-        for rel, src in entries.items():
-            cls._link_or_copy(src, asset_dir / rel)
-        # ORT owns hashing, URI generation, validation, and materialization at commit.
-        # The staged source directory must remain alive until package.commit().
-        return package.add_shared_asset(str(asset_dir))
-
-    @staticmethod
-    def _external_data_files(model_path: Path) -> list[tuple[str, Path]]:
-        """Return (recorded_relative_location, resolved_source_path) for each external-data file."""
-        import onnx
-
-        model = onnx.load(str(model_path), load_external_data=False)
-        from onnx import external_data_helper
-
-        seen: set[str] = set()
-        files: list[tuple[str, Path]] = []
-        for tensor in external_data_helper._get_all_tensors(model):  # pylint: disable=W0212
-            if not external_data_helper.uses_external_data(tensor):
-                continue
-            location = external_data_helper.ExternalDataInfo(tensor).location
-            if location in seen:
-                continue
-            seen.add(location)
-            safe_location = ORTModelPackage._safe_relative_location(location)
-            src = ORTModelPackage._resolve_source_within_directory(model_path.parent, safe_location, model_path)
-            files.append((safe_location, src))
-        return files
-
-    @staticmethod
-    def _safe_relative_location(location: str) -> str:
-        """Validate an ONNX-recorded path using both POSIX and Windows path rules."""
-        if not isinstance(location, str):
-            raise ValueError(f"External-data or EPContext location must be a string, got {type(location).__name__}.")
-        normalized = location.replace("\\", "/")
-        posix_path = PurePosixPath(normalized)
-        windows_path = PureWindowsPath(location)
-        is_empty_or_invalid = not normalized or "\x00" in normalized
-        is_rooted = posix_path.is_absolute() or windows_path.is_absolute() or bool(windows_path.drive)
-        escapes_root = ".." in posix_path.parts or ".." in windows_path.parts
-        if is_empty_or_invalid or is_rooted or escapes_root:
-            raise ValueError(f"External-data or EPContext location must be a safe relative path: {location!r}.")
-        return posix_path.as_posix()
-
-    @staticmethod
-    def _resolve_source_within_directory(directory: Path, location: str, model_path: Path) -> Path:
-        root = directory.resolve()
-        source = (root / location).resolve()
-        if not source.is_relative_to(root):
-            raise ValueError(f"Referenced file {location!r} resolves outside the model directory {root}.")
-        if not source.is_file():
-            raise FileNotFoundError(f"Referenced file {location!r} for {model_path} not found: {source}")
-        return source
-
-    @staticmethod
-    def _add_asset_entry(entries: dict[str, Path], location: str, src: Path) -> None:
-        """Add {location: src} to entries, rejecting distinct files that collide on the same location."""
-        existing = entries.get(location)
-        if existing is not None and existing.resolve() != src.resolve():
-            raise ValueError(f"Two distinct files map to the same package location '{location}': {existing}, {src}")
-        entries[location] = src
-
-    @staticmethod
-    def _link_or_copy(src: Path, dest: Path) -> None:
-        """Hard-link src to dest to avoid duplicating large weights, falling back to a copy across volumes."""
-        if src.resolve() == dest.resolve():
-            return
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.link(src, dest)
-        except OSError:
-            shutil.copy2(str(src), str(dest))
-
-    @staticmethod
-    def _copy_preserving_location(src: Path, dest: Path) -> None:
-        if src.resolve() == dest.resolve():
-            return
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(str(src), str(dest))
 
     @staticmethod
     def _add_variants(

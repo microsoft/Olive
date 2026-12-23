@@ -16,6 +16,7 @@ from onnx import TensorProto, helper
 from olive.hardware.accelerator import AcceleratorSpec
 from olive.model import CompositeModelHandler, ONNXModelHandler
 from olive.passes.olive_pass import create_pass_from_dict
+from olive.passes.onnx import model_package_utils
 from olive.passes.onnx.model_package import ORTModelPackage
 from test.passes.onnx.ort_model_package_test_utils import (
     CPU_EP,
@@ -116,7 +117,7 @@ def test_composite_input_creates_variant_per_component(tmp_path, native_model_pa
     model = _composite(tmp_path / "compiled", ["643E", "B03E"], source_model=source)
     p = _pass({"package_name": "m", "session_options": {"ep.context_file_path": "model_ctx.onnx"}})
 
-    with patch.object(ORTModelPackage, "_read_compat", return_value="compat-1"):
+    with patch.object(model_package_utils, "read_compat", return_value="compat-1"):
         result = p.run(model, str(tmp_path / "out"))
 
     pkg = tmp_path / "out" / "m.ortpackage"
@@ -152,7 +153,7 @@ def test_single_model_input_uses_default_variant(tmp_path, mock_model_package):
     model = ONNXModelHandler(model_path=str(ctx.parent), onnx_file_name=ctx.name)
     p = _pass({"package_name": "m", "shared_asset_model_path": str(source)})
 
-    with patch.object(ORTModelPackage, "_read_compat", return_value=""):
+    with patch.object(model_package_utils, "read_compat", return_value=""):
         p.run(model, str(tmp_path / "out"))
 
     assert mock_model_package.set_variant.call_args.args[:2] == ("m", "m.npu_default")
@@ -162,7 +163,7 @@ def test_package_uses_native_authoring_api(tmp_path, mock_model_package):
     source = _make_model(tmp_path / "src" / "model.onnx")
     model = _composite(tmp_path / "compiled", ["643E"], source_model=source)
     p = _pass({"package_name": "m"})
-    with patch.object(ORTModelPackage, "_read_compat", return_value="compat"):
+    with patch.object(model_package_utils, "read_compat", return_value="compat"):
         result = p.run(model, str(tmp_path / "out"))
 
     mock_model_package.set_metadata.assert_called_once_with(name="m", version="1.0.0")
@@ -199,7 +200,7 @@ def test_session_options_are_written_as_strings(tmp_path, mock_model_package):
             "session_options": {"ep.enable_weightless": 1, "ep.context_embed_mode": False, "threshold": 0.5},
         }
     )
-    with patch.object(ORTModelPackage, "_read_compat", return_value=""):
+    with patch.object(model_package_utils, "read_compat", return_value=""):
         p.run(model, str(tmp_path / "out"))
 
     executor_info = json.loads(mock_model_package.set_variant_executor_info_inline.call_args.args[3])
@@ -223,7 +224,7 @@ def test_session_options_reject_non_scalar_values(tmp_path, mock_model_package, 
 def test_provider_options_are_written_to_executor_info_as_strings(tmp_path, mock_model_package):
     model = _composite(tmp_path / "compiled", ["643E"])
     p = _pass({"package_name": "m", "create_shared_asset": False, "provider_options": {"num_of_threads": 4, "x": True}})
-    with patch.object(ORTModelPackage, "_read_compat", return_value=""):
+    with patch.object(model_package_utils, "read_compat", return_value=""):
         p.run(model, str(tmp_path / "out"))
 
     executor_info = json.loads(mock_model_package.set_variant_executor_info_inline.call_args.args[3])
@@ -233,7 +234,7 @@ def test_provider_options_are_written_to_executor_info_as_strings(tmp_path, mock
 def test_provider_options_are_omitted_by_default(tmp_path, mock_model_package):
     model = _composite(tmp_path / "compiled", ["643E"])
     p = _pass({"package_name": "m", "create_shared_asset": False})
-    with patch.object(ORTModelPackage, "_read_compat", return_value=""):
+    with patch.object(model_package_utils, "read_compat", return_value=""):
         p.run(model, str(tmp_path / "out"))
 
     executor_info = json.loads(mock_model_package.set_variant_executor_info_inline.call_args.args[3])
@@ -267,13 +268,13 @@ def test_ep_context_binary_files_treats_missing_embed_mode_as_embedded(tmp_path)
     ctx_path = tmp_path / "model_ctx.onnx"
     onnx.save(model, str(ctx_path))
 
-    assert not ORTModelPackage._ep_context_binary_files(ctx_path)
+    assert not model_package_utils.ep_context_binary_files(ctx_path)
 
 
 def test_package_name_defaults_to_shared_asset_model_stem(tmp_path, mock_model_package):
     source = _make_model(tmp_path / "src" / "my_model.onnx")
     model = _composite(tmp_path / "compiled", ["643E"], source_model=source)
-    with patch.object(ORTModelPackage, "_read_compat", return_value=""):
+    with patch.object(model_package_utils, "read_compat", return_value=""):
         _pass({}).run(model, str(tmp_path / "out"))
 
     assert mock_model_package.set_metadata.call_args.kwargs["name"] == "my_model"
@@ -372,7 +373,7 @@ def test_commit_failure_does_not_publish_package(tmp_path, mock_model_package):
 
     mock_model_package.commit.side_effect = commit
     with (
-        patch.object(ORTModelPackage, "_read_compat", return_value=""),
+        patch.object(model_package_utils, "read_compat", return_value=""),
         pytest.raises(RuntimeError, match="native commit failed"),
     ):
         _pass({"package_name": "m", "create_shared_asset": False}).run(model, str(tmp_path / "out"))
@@ -395,7 +396,7 @@ def test_read_compat_reads_from_ort_pybind_module(tmp_path):
     ctx_model = tmp_path / "model_ctx.onnx"
     # no create=True: the test must fail if ORT moves or renames the binding
     with patch("onnxruntime.capi._pybind_state.get_compatibility_info_from_model", return_value="compat") as get_compat:
-        assert ORTModelPackage._read_compat(ctx_model, _EP) == "compat"
+        assert model_package_utils.read_compat(ctx_model, _EP) == "compat"
     get_compat.assert_called_once_with(str(ctx_model), _EP)
 
 
@@ -405,7 +406,7 @@ def test_read_compat_prefers_public_onnxruntime_api(tmp_path):
         patch("onnxruntime.get_compatibility_info_from_model", return_value="public", create=True) as public,
         patch("onnxruntime.capi._pybind_state.get_compatibility_info_from_model", create=True) as private,
     ):
-        assert ORTModelPackage._read_compat(ctx_model, _EP) == "public"
+        assert model_package_utils.read_compat(ctx_model, _EP) == "public"
     public.assert_called_once_with(str(ctx_model), _EP)
     private.assert_not_called()
 
@@ -418,7 +419,7 @@ def test_read_compat_raises_when_binding_is_missing(tmp_path, monkeypatch):
     monkeypatch.delattr(_pybind_state, "get_compatibility_info_from_model", raising=False)
 
     with pytest.raises(RuntimeError, match="does not provide get_compatibility_info_from_model"):
-        ORTModelPackage._read_compat(tmp_path / "model_ctx.onnx", _EP)
+        model_package_utils.read_compat(tmp_path / "model_ctx.onnx", _EP)
 
 
 # ─── _external_data_files ────────────────────────────────────────────────────
@@ -426,7 +427,7 @@ def test_read_compat_raises_when_binding_is_missing(tmp_path, monkeypatch):
 
 def test_external_data_files_preserves_relative_location(tmp_path):
     model = _make_model(tmp_path / "model.onnx", external_location="weights/model.data")
-    files = ORTModelPackage._external_data_files(model)
+    files = model_package_utils.external_data_files(model)
     assert [loc for loc, _ in files] == ["weights/model.data"]
     assert files[0][1] == tmp_path / "weights" / "model.data"
 
@@ -435,13 +436,13 @@ def test_external_data_files_rejects_missing_file(tmp_path):
     model = _make_model(tmp_path / "model.onnx")
     (tmp_path / "weights.data").unlink()
     with pytest.raises(FileNotFoundError):
-        ORTModelPackage._external_data_files(model)
+        model_package_utils.external_data_files(model)
 
 
 @pytest.mark.parametrize("location", ["../victim.data", "..\\victim.data", "/tmp/victim.data", "C:\\victim.data"])
 def test_external_locations_reject_unsafe_paths(location):
     with pytest.raises(ValueError, match="safe relative path"):
-        ORTModelPackage._safe_relative_location(location)
+        model_package_utils.safe_relative_location(location)
 
 
 def test_external_data_files_includes_nested_subgraph_initializers(tmp_path):
@@ -476,7 +477,7 @@ def test_external_data_files_includes_nested_subgraph_initializers(tmp_path):
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
     onnx.save(model, str(path))
 
-    assert ORTModelPackage._external_data_files(path) == [("subgraph.data", weights_path)]
+    assert model_package_utils.external_data_files(path) == [("subgraph.data", weights_path)]
 
 
 # ─── EPContext sidecar files ─────────────────────────────────────────────────
@@ -494,11 +495,11 @@ def test_compiled_context_auxiliary_files_follow_ep_cache_context_reference(tmp_
     ctx_path = ctx_dir / "renamed_ctx.onnx"
     onnx.save(model, str(ctx_path))
 
-    assert ORTModelPackage._compiled_context_auxiliary_files(ctx_path) == [
+    assert model_package_utils.compiled_context_auxiliary_files(ctx_path) == [
         ("blobs/compiled.bin", ctx_dir / "blobs" / "compiled.bin")
     ]
     output_ctx = tmp_path / "package" / "variant" / "model_ctx.onnx"
-    ORTModelPackage._copy_variant(ctx_path, output_ctx)
+    model_package_utils.copy_variant(ctx_path, output_ctx)
     assert (output_ctx.parent / "blobs" / "compiled.bin").read_bytes() == b"context"
     assert output_ctx.is_file()
 
@@ -513,7 +514,7 @@ def test_compiled_context_auxiliary_files_reject_unsafe_ep_cache_context(tmp_pat
     onnx.save(model, str(ctx_path))
 
     with pytest.raises(ValueError, match="safe relative path"):
-        ORTModelPackage._compiled_context_auxiliary_files(ctx_path)
+        model_package_utils.compiled_context_auxiliary_files(ctx_path)
 
 
 # ─── _add_shared_asset ───────────────────────────────────────────────────────
@@ -523,7 +524,7 @@ def test_add_shared_asset_preserves_nested_layout(tmp_path, native_model_package
     model = _make_model(tmp_path / "model.onnx", external_location="weights/model.data")
     package_dir = tmp_path / "pkg"
     with native_model_package() as package:
-        uri = ORTModelPackage._add_shared_asset(model, package, tmp_path / "asset")
+        uri = model_package_utils.add_shared_asset(model, package, tmp_path / "asset")
         package.commit(str(package_dir))
 
     assert uri.startswith("sha256:")
@@ -536,12 +537,12 @@ def test_add_shared_asset_preserves_nested_layout(tmp_path, native_model_package
 
 def test_add_asset_entry_detects_collision():
     entries = {}
-    ORTModelPackage._add_asset_entry(entries, "w.data", Path("a/w.data"))
+    model_package_utils.add_asset_entry(entries, "w.data", Path("a/w.data"))
     # same file + location is idempotent
-    ORTModelPackage._add_asset_entry(entries, "w.data", Path("a/w.data"))
+    model_package_utils.add_asset_entry(entries, "w.data", Path("a/w.data"))
     # distinct file mapping to the same location is rejected
     with pytest.raises(ValueError, match="same package location"):
-        ORTModelPackage._add_asset_entry(entries, "w.data", Path("b/w.data"))
+        model_package_utils.add_asset_entry(entries, "w.data", Path("b/w.data"))
 
 
 # ─── existing_package_path (edit an existing package) ────────────────────────
@@ -575,7 +576,7 @@ def test_run_for_config_replaces_variant_in_copy_when_existing_package_path_set(
     model = _runnable_composite(tmp_path / "compiled", {"B": 5.0})
     p = _cpu_pass({"existing_package_path": str(package_root), "create_shared_asset": False})
 
-    with patch.object(ORTModelPackage, "_read_compat", return_value="compat-new"):
+    with patch.object(model_package_utils, "read_compat", return_value="compat-new"):
         result = p.run(model, str(tmp_path / "out"))
 
     edited = tmp_path / "out" / "m.ortpackage"
@@ -602,7 +603,7 @@ def test_run_for_config_adds_new_variant_when_name_not_in_existing_package(tmp_p
         }
     )
 
-    with patch.object(ORTModelPackage, "_read_compat", return_value=""):
+    with patch.object(model_package_utils, "read_compat", return_value=""):
         result = p.run(model, str(tmp_path / "out"))
 
     edited = tmp_path / "out" / "m.ortpackage"
@@ -635,7 +636,7 @@ def test_run_for_config_warns_when_replaced_variant_keeps_weights_folder(tmp_pat
     model = _runnable_composite(tmp_path / "compiled", {"A": 5.0}, source_model=source)
     p = _cpu_pass({"existing_package_path": str(package_root), "create_shared_asset": False})
 
-    with patch.object(ORTModelPackage, "_read_compat", return_value=""), caplog.at_level("WARNING"):
+    with patch.object(model_package_utils, "read_compat", return_value=""), caplog.at_level("WARNING"):
         p.run(model, str(tmp_path / "out"))
 
     assert "keep their weights folders {'m.cpu_A': 'w'}" in caplog.text
@@ -647,7 +648,7 @@ def test_run_for_config_keeps_weights_folder_when_replacing_weightless_variant(t
     model = _runnable_composite(tmp_path / "compiled", {"A": 5.0}, source_model=source)
     p = _cpu_pass({"existing_package_path": str(package_root), "create_shared_asset": False})
 
-    with patch.object(ORTModelPackage, "_read_compat", return_value=""):
+    with patch.object(model_package_utils, "read_compat", return_value=""):
         p.run(model, str(tmp_path / "out"))
 
     variants = json.loads((tmp_path / "out" / "m.ortpackage" / "manifest.json").read_text())["components"]["m"]
@@ -690,7 +691,7 @@ def test_run_for_config_omits_variant_without_model_file_from_output(tmp_path, n
         }
     )
 
-    with patch.object(ORTModelPackage, "_read_compat", return_value=""):
+    with patch.object(model_package_utils, "read_compat", return_value=""):
         result = p.run(model, str(tmp_path / "out"))
 
     # the variant without an ONNX model file stays in the package but is not part of the output model
@@ -702,7 +703,7 @@ def test_run_for_config_stages_shared_asset_when_existing_package_has_none(tmp_p
     source = make_runnable_model(tmp_path / "src" / "orig.onnx", 1.0)
     model = _runnable_composite(tmp_path / "compiled", {"A": 5.0}, source_model=source)
 
-    with patch.object(ORTModelPackage, "_read_compat", return_value=""):
+    with patch.object(model_package_utils, "read_compat", return_value=""):
         _cpu_pass({"existing_package_path": str(package_root)}).run(model, str(tmp_path / "out"))
 
     edited = tmp_path / "out" / "m.ortpackage"
@@ -719,7 +720,7 @@ def test_run_for_config_raises_when_existing_variant_and_on_existing_variant_err
     )
 
     with (
-        patch.object(ORTModelPackage, "_read_compat", return_value=""),
+        patch.object(model_package_utils, "read_compat", return_value=""),
         pytest.raises(ValueError, match="already exist"),
     ):
         p.run(model, str(tmp_path / "out"))
@@ -761,7 +762,7 @@ def test_run_for_config_adds_and_removes_variants_in_one_run(tmp_path, native_mo
         }
     )
 
-    with patch.object(ORTModelPackage, "_read_compat", return_value=""), _compiled_stand_ins():
+    with patch.object(model_package_utils, "read_compat", return_value=""), _compiled_stand_ins():
         result = p.run(model, str(tmp_path / "out"))
 
     edited = tmp_path / "out" / "m.ortpackage"
@@ -785,7 +786,7 @@ def test_run_for_config_replaces_only_variant_with_new_one_when_removed_in_same_
         }
     )
 
-    with patch.object(ORTModelPackage, "_read_compat", return_value=""), _compiled_stand_ins():
+    with patch.object(model_package_utils, "read_compat", return_value=""), _compiled_stand_ins():
         result = p.run(model, str(tmp_path / "out"))
 
     assert result.model_component_names == ["m.cpu_C"]
@@ -842,7 +843,7 @@ def test_run_for_config_adds_variant_to_existing_package_when_in_place(tmp_path,
         }
     )
 
-    with patch.object(ORTModelPackage, "_read_compat", return_value=""):
+    with patch.object(model_package_utils, "read_compat", return_value=""):
         result = p.run(model, str(tmp_path / "out"))
 
     assert set(_variants(package_root)) == {"m.cpu_A", "m.cpu_C"}
@@ -861,7 +862,7 @@ def test_run_for_config_replaces_variant_without_leaving_old_folder_when_in_plac
 
     for run, scale in enumerate([5.0, 7.0]):
         model = _runnable_composite(tmp_path / f"compiled{run}", {"A": scale})
-        with patch.object(ORTModelPackage, "_read_compat", return_value=""):
+        with patch.object(model_package_utils, "read_compat", return_value=""):
             p.run(model, str(tmp_path / f"out{run}"))
 
         variant_directory = _variants(package_root)["m.cpu_A"]["variant_directory"]
@@ -882,7 +883,7 @@ def test_run_for_config_deletes_removed_variant_folder_when_in_place(tmp_path, n
         }
     )
 
-    with patch.object(ORTModelPackage, "_read_compat", return_value=""), _compiled_stand_ins():
+    with patch.object(model_package_utils, "read_compat", return_value=""), _compiled_stand_ins():
         result = p.run(model, str(tmp_path / "out"))
 
     assert set(_variants(package_root)) == {"m.cpu_B", "m.cpu_C"}
@@ -897,7 +898,7 @@ def test_run_for_config_deletes_shared_asset_no_variant_uses_when_in_place(tmp_p
     model = _runnable_composite(tmp_path / "compiled", {"A": 5.0}, source_model=new_weights)
     p = _cpu_pass({"existing_package_path": str(package_root), "in_place": True, "remove_variants": ["m.cpu_B"]})
 
-    with patch.object(ORTModelPackage, "_read_compat", return_value=""), _compiled_stand_ins():
+    with patch.object(model_package_utils, "read_compat", return_value=""), _compiled_stand_ins():
         p.run(model, str(tmp_path / "out"))
 
     new_uri = _variants(package_root)["m.cpu_A"]["executor_info"]["ort"]["session_options"][WEIGHTS_OPTION]
@@ -916,7 +917,7 @@ def test_run_for_config_leaves_package_unchanged_when_in_place_edit_fails(tmp_pa
 
     # fails after m.cpu_A's replacement is staged, before the commit
     with (
-        patch.object(ORTModelPackage, "_read_compat", return_value=""),
+        patch.object(model_package_utils, "read_compat", return_value=""),
         patch.object(ORTModelPackage, "_package_model_handler", side_effect=RuntimeError("edit failed")),
         pytest.raises(RuntimeError, match="edit failed"),
     ):
@@ -997,7 +998,7 @@ def test_olive_run_edits_package_again_when_rerun_in_place_with_same_config(tmp_
 
     variant_directories = []
     for _ in range(2):
-        with patch.object(ORTModelPackage, "_read_compat", return_value=""):
+        with patch.object(model_package_utils, "read_compat", return_value=""):
             olive_run(config)
         variant_directory = _variants(package_root)["m.cpu_A"]["variant_directory"]
         assert _package_entries(package_root) == {"manifest.json", "m", variant_directory}
@@ -1024,7 +1025,7 @@ def test_olive_run_does_not_copy_package_to_default_output_dir_when_in_place(
     workdir.mkdir()
     monkeypatch.chdir(workdir)
 
-    with patch.object(ORTModelPackage, "_read_compat", return_value=""):
+    with patch.object(model_package_utils, "read_compat", return_value=""):
         olive_run(_in_place_workflow(package_root, tmp_path / "compiled", tmp_path / "cache"))
 
     assert run_package(package_root) == ("m.cpu_A", 10.0)
@@ -1047,7 +1048,7 @@ def test_olive_run_edits_changed_package_again_when_rerun_in_copy_mode_with_same
             build_package(tmp_path / "pkg", {"m.cpu_A": 2.0, "m.cpu_B": 3.0})
         config = _in_place_workflow(package_root, tmp_path / "compiled", tmp_path / "cache", tmp_path / f"out{run}")
         config["passes"]["package"]["in_place"] = False
-        with patch.object(ORTModelPackage, "_read_compat", return_value=""):
+        with patch.object(model_package_utils, "read_compat", return_value=""):
             olive_run(config)
         outputs.append(set(_variants(tmp_path / f"out{run}" / "m.ortpackage")))
 
@@ -1125,7 +1126,7 @@ def test_run_for_config_adds_ep_context_model_when_remove_variants_set(tmp_path,
         {"existing_package_path": str(package_root), "create_shared_asset": False, "remove_variants": ["m.cpu_A"]}
     )
 
-    with patch.object(ORTModelPackage, "_read_compat", return_value=""):
+    with patch.object(model_package_utils, "read_compat", return_value=""):
         result = p.run(model, str(tmp_path / "out"))
 
     assert result.model_component_names == ["m.cpu_B", "m.cpu_C"]

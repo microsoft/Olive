@@ -338,5 +338,7 @@ The input must be either all compiled EPContext models or all uncompiled models;
   cache that is not reused, and every pass after it runs again. Back up the package first, and do not edit it while an
   application has it loaded.
 - **Not in place.** The cache key includes a fingerprint of the package (the path, size and modification time of each
-  file), so the pass runs again when the package changes. Do not set `engine.output_dir` to the folder that contains
+  file), so the pass runs again when the package changes. On the same volume, the copy hard-links the model, weight
+  and EPContext files of the existing package instead of copying them, so do not modify those files in place
+  afterwards; the edit itself never does. Do not set `engine.output_dir` to the folder that contains
   the package, because the edited copy would be merged over it and leave replaced or removed variants behind.

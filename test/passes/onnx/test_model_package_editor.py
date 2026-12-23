@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from olive.passes.onnx import model_package_utils
 from olive.passes.onnx.model_package import ORTModelPackage
 from olive.passes.onnx.model_package_editor import ORTModelPackageEditor, VariantSource
 from test.passes.onnx.ort_model_package_test_utils import (
@@ -36,7 +37,7 @@ def native_model_package():
 
 @pytest.fixture
 def compat():
-    with patch.object(ORTModelPackage, "_read_compat", return_value="compat-new") as read_compat:
+    with patch.object(model_package_utils, "read_compat", return_value="compat-new") as read_compat:
         yield read_compat
 
 
@@ -221,7 +222,7 @@ def test_upsert_variant_removes_staged_directory_when_compat_read_fails(tmp_path
 
     with ORTModelPackageEditor.open(package_root) as editor:
         with (
-            patch.object(ORTModelPackage, "_read_compat", side_effect=RuntimeError("no compat")),
+            patch.object(model_package_utils, "read_compat", side_effect=RuntimeError("no compat")),
             pytest.raises(RuntimeError, match="no compat"),
         ):
             editor.upsert_variant("m", _source(tmp_path, "m.cpu_b", 5.0))
@@ -371,6 +372,25 @@ def test_open_with_output_path_edits_copy_and_leaves_source_untouched(tmp_path, 
     assert (package_root / "m" / "m.cpu_a").is_dir()
     assert set(_manifest_variants(copy_root)) == {"m.cpu_b"}
     assert not (copy_root / "m" / "m.cpu_a").exists()
+
+
+def test_open_with_output_path_hard_links_model_files_and_copies_metadata(tmp_path, native_model_package, compat):
+    package_root, _ = build_package(tmp_path, {"m.cpu_a": 2.0, "m.cpu_b": 3.0})
+    source_files = {p.relative_to(package_root): p.read_bytes() for p in package_root.rglob("*") if p.is_file()}
+    copy_root = tmp_path / "edited" / "m.ortpackage"
+
+    with ORTModelPackageEditor.open(package_root, output_path=copy_root) as editor:
+        model_file = Path("m") / "m.cpu_a" / "model_ctx.onnx"
+        assert (copy_root / model_file).samefile(package_root / model_file)
+        assert not (copy_root / "manifest.json").samefile(package_root / "manifest.json")
+        editor.upsert_variant("m", _source(tmp_path, "m.cpu_a", 9.0))
+        editor.remove_variant("m", "m.cpu_b")
+        editor.commit()
+
+    # replacing and removing variants in the copy leaves every file of the source package as it was
+    assert {p.relative_to(package_root): p.read_bytes() for p in package_root.rglob("*") if p.is_file()} == (
+        source_files
+    )
 
 
 def test_open_with_output_path_removes_copy_when_edit_fails(tmp_path, native_model_package):
