@@ -2785,6 +2785,32 @@ def test_quickgelu_to_sigmoid(tmp_path):
     assert op_types.count(OpType.Mul) == 2
 
 
+@pytest.mark.parametrize("alpha", [None, 1.0])
+def test_decompose_quickgelu_keeps_alpha(tmp_path, alpha):
+    # setup: ONNX Runtime fuses SiLU into QuickGelu with alpha=1.0
+    attributes = {} if alpha is None else {"alpha": alpha}
+    graph = helper.make_graph(
+        nodes=[helper.make_node(OpType.QuickGelu, ["input"], ["output"], domain=MSFT_DOMAIN, **attributes)],
+        name="TestGraph",
+        inputs=[helper.make_tensor_value_info("input", TensorProto.FLOAT, [5])],
+        outputs=[helper.make_tensor_value_info("output", TensorProto.FLOAT, [5])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 14), helper.make_opsetid(MSFT_DOMAIN, 1)])
+    model.ir_version = 10
+    model_path = tmp_path / "model.onnx"
+    onnx.save(model, model_path)
+    p = create_pass_from_dict(GraphSurgeries, {"surgeries": [{"surgeon": "DecomposeQuickGelu"}]}, disable_search=True)
+
+    # execute
+    output_model = p.run(ONNXModelHandler(model_path=str(model_path)), str(tmp_path / "onnx"))
+
+    # assert
+    x = np.array([-2.0, -0.5, 0.0, 0.5, 2.0], dtype=np.float32)
+    expected = InferenceSession(str(model_path), providers=["CPUExecutionProvider"]).run(None, {"input": x})[0]
+    actual = InferenceSession(output_model.model_path, providers=["CPUExecutionProvider"]).run(None, {"input": x})[0]
+    np.testing.assert_allclose(actual, expected, atol=1e-6)
+
+
 def test_decompose_rotary_embedding(tmp_path):
     # setup
     batch_size, seq_len, hidden_size = 2, 8, 64
