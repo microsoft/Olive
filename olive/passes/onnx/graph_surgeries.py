@@ -789,12 +789,13 @@ class DecomposeQuickGelu(Surgeon):
         )
 
     def _target_pattern(self, op, x):
-        return op.QuickGelu(x, _domain=MSFT_DOMAIN)
+        return op.QuickGelu(x, _domain=MSFT_DOMAIN, _outputs=["quick_gelu"])
 
-    def _replacement_pattern(self, op, x):
+    def _replacement_pattern(self, op, x, quick_gelu):
         # Create alpha constant
         x_dtype = x.dtype if x.dtype is not None else ir.DataType.FLOAT
-        alpha = op.Constant(value=ir.tensor(self.ALPHA, dtype=x_dtype))
+        alpha_value = quick_gelu.producer().attributes.get_float("alpha", self.ALPHA)
+        alpha = op.Constant(value=ir.tensor(alpha_value, dtype=x_dtype))
 
         # Compute: x * sigmoid(alpha * x)
         alpha_x = op.Mul(alpha, x)
