@@ -2960,10 +2960,11 @@ def test_decompose_rotary_embedding_multi_head(tmp_path, input_shape, rotary_dim
 
 
 @pytest.mark.parametrize("opset_version", [11, 21])
+@pytest.mark.parametrize("input_shape", [[2, 6, 8], [2, 6, 32]])
+@pytest.mark.parametrize("use_offset", [False, True])
 @pytest.mark.parametrize("unknown_rank", [False, True])
-def test_decompose_rotary_embedding_single_head(tmp_path, unknown_rank, opset_version):
-    # setup
-    input_shape = [2, 6, 8]
+def test_decompose_rotary_embedding_without_num_heads(tmp_path, unknown_rank, use_offset, input_shape, opset_version):
+    # setup: the caches have a head size of 8, so the input has 1 or 4 heads
     angles = np.arange(16)[:, np.newaxis] / 100 ** (np.arange(0, 8, 2) / 8)
     nodes = [
         helper.make_node(
@@ -2981,7 +2982,7 @@ def test_decompose_rotary_embedding_single_head(tmp_path, unknown_rank, opset_ve
         name="TestGraph",
         inputs=[
             helper.make_tensor_value_info("input", TensorProto.FLOAT, input_shape),
-            helper.make_tensor_value_info("position_ids", TensorProto.INT64, input_shape[:2]),
+            helper.make_tensor_value_info("position_ids", TensorProto.INT64, [1] if use_offset else input_shape[:2]),
         ],
         outputs=[helper.make_tensor_value_info("output", TensorProto.FLOAT, None)],
         initializer=[
@@ -3003,10 +3004,12 @@ def test_decompose_rotary_embedding_single_head(tmp_path, unknown_rank, opset_ve
     output_model = p.run(ONNXModelHandler(model_path=str(model_path)), str(tmp_path / "onnx"))
 
     # assert
-    assert OpType.RotaryEmbedding not in {node.op_type for node in output_model.load_model().graph.node}
+    is_skipped = OpType.RotaryEmbedding in {node.op_type for node in output_model.load_model().graph.node}
+    assert is_skipped == (unknown_rank and use_offset)
+    position_ids = np.array([3] if use_offset else [np.arange(6), np.arange(6) + 1], dtype=np.int64)
     data = {
         "input": np.random.default_rng(0).standard_normal(input_shape).astype(np.float32),
-        "position_ids": np.array([np.arange(6), np.arange(6) + 1], dtype=np.int64),
+        "position_ids": position_ids,
     }
     expected = InferenceSession(str(model_path), providers=["CPUExecutionProvider"]).run(None, data)[0]
     actual = InferenceSession(output_model.model_path, providers=["CPUExecutionProvider"]).run(None, data)[0]

@@ -867,10 +867,16 @@ class DecomposeRotaryEmbedding(Surgeon):
         )
 
     def _has_known_rank(self, context, x, position_ids, rotaryembedding_out: ir.Value, **_) -> bool:
-        # the input rank is not needed for a single head
         num_heads = rotaryembedding_out.producer().attributes.get_int("num_heads", 0)
-        x_supported = num_heads <= 1 if x.shape is None else len(x.shape) in (3, 4)
-        if not x_supported or position_ids.shape is None:
+        if position_ids.shape is None:
+            x_supported = False
+        elif x.shape is not None:
+            x_supported = len(x.shape) in (3, 4)
+        else:
+            # The rank is not needed for a single head. Without num_heads there can be more heads, then
+            # the sequence length for a single start position is unknown.
+            x_supported = num_heads == 1 or (num_heads == 0 and len(position_ids.shape) == 2)
+        if not x_supported:
             logger.warning("Skipping RotaryEmbedding: the shapes of its input and position_ids must be known.")
             return False
         return True
@@ -899,9 +905,11 @@ class DecomposeRotaryEmbedding(Surgeon):
         is_unknown_rank = x.shape is None
         is_4d = not is_unknown_rank and len(x.shape) == 4
         if is_unknown_rank:
-            # single head: [batch, seq, head_size]
-            last_dim = op.Gather(op.Shape(x), minus_one_1d, axis=0)
-            scaled = op.Reshape(scaled, op.Concat(zero_1d, minus_one_1d, last_dim, axis=0))
+            head_size_1d = last_dim = op.Gather(op.Shape(x), minus_one_1d, axis=0)
+            if num_heads == 0:
+                head_size_1d = op.Mul(op.Gather(op.Shape(cos_cache), one_1d, axis=0), two_1d)
+            heads_1d = op.Div(last_dim, head_size_1d)
+            scaled = op.Reshape(scaled, op.Concat(zero_1d, minus_one_1d, heads_1d, head_size_1d, axis=0))
         elif not is_4d:
             if num_heads > 0:
                 head_shape = op.Constant(value=ir.tensor([0, 0, num_heads, -1], dtype=ir.DataType.INT64))
@@ -917,14 +925,11 @@ class DecomposeRotaryEmbedding(Surgeon):
             # a single value is the position of the first token
             batch = 1
             seq_dim = op.Gather(op.Shape(scaled), two_1d if is_4d else one_1d, axis=0)
-            zero_s = op.Squeeze(zero_1d, zero_1d)
-            one_s = op.Squeeze(one_1d, zero_1d)
-            offsets = op.Range(zero_s, op.Squeeze(seq_dim, zero_1d), one_s)
+            zero_s = op.Squeeze(zero_1d)
+            one_s = op.Squeeze(one_1d)
+            offsets = op.Range(zero_s, op.Squeeze(seq_dim), one_s)
             position_ids = op.Add(offsets, position_ids)
-        if is_unknown_rank:
-            position_shape = [batch, -1]
-        else:
-            position_shape = [batch, 1, -1] if is_4d else [batch, -1, 1]
+        position_shape = [batch, 1, -1] if is_4d else [batch, -1, 1]
         position_ids = op.Reshape(position_ids, op.Constant(value=ir.tensor(position_shape, dtype=ir.DataType.INT64)))
         cos_r = op.Gather(cos_cache, position_ids, axis=0)
         sin_r = op.Gather(sin_cache, position_ids, axis=0)
@@ -948,11 +953,11 @@ class DecomposeRotaryEmbedding(Surgeon):
 
         if interleaved:
             # produce scalars for Range
-            zero_s = op.Squeeze(zero_1d, zero_1d)
-            two_s = op.Squeeze(two_1d, zero_1d)
-            last_s = op.Squeeze(last_size, zero_1d)
+            zero_s = op.Squeeze(zero_1d)
+            two_s = op.Squeeze(two_1d)
+            last_s = op.Squeeze(last_size)
             idx_r = op.Range(zero_s, last_s, two_s)
-            one_s = op.Squeeze(one_1d, zero_1d)
+            one_s = op.Squeeze(one_1d)
             idx_i = op.Range(one_s, last_s, two_s)
             in_r = op.Gather(scaled, idx_r, axis=-1)
             in_i = op.Gather(scaled, idx_i, axis=-1)
