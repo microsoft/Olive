@@ -521,6 +521,9 @@ def hardlink_copy_dir(src_dir, dst_dir, **kwargs):
     """
     src_path = Path(src_dir).resolve()
     dst_path = Path(dst_dir).resolve()
+    if dst_path == src_path and src_path.is_dir():
+        return
+    
     if dst_path != src_path and dst_path.is_relative_to(src_path):
         # Copying a directory into itself would keep creating nested copies
         # of the destination inside the source.
