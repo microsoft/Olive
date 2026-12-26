@@ -254,5 +254,19 @@ def test_copy_dir_into_itself_raises(create_dir):
         hardlink_copy_dir(create_dir, create_dir / "nested_copy")
 
 
+def test_copy_dir_onto_itself_keeps_dangling_symlink(create_dir):
+    link = create_dir / "dangling_link"
+    try:
+        link.symlink_to(create_dir / "missing_target")
+    except (NotImplementedError, OSError):
+        pytest.skip("Symlink creation is not supported or permitted on this platform")
+
+    hardlink_copy_dir(create_dir, create_dir, symlinks=True)
+
+    assert link.is_symlink()
+    assert not link.exists()
+    assert link.readlink() == create_dir / "missing_target"
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-s", "test/common/test_hardlink_copy.py"]))
