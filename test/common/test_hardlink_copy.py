@@ -225,5 +225,34 @@ def test_rename_has_no_impact(create_dir, tmp_path):
             assert dst_filepath.samefile(src_filepath)
 
 
+def test_copy_file_onto_itself_keeps_file(create_dir):
+    src_filepath = create_dir / "file1.ext1"
+    contents = src_filepath.read_bytes()
+    hardlink_copy_file(src_filepath, src_filepath)
+    assert src_filepath.exists()
+    assert src_filepath.read_bytes() == contents
+
+
+def test_copy_file_to_its_own_dir_keeps_file(create_dir):
+    src_filepath = create_dir / "file1.ext1"
+    contents = src_filepath.read_bytes()
+    hardlink_copy_file(src_filepath, create_dir)
+    assert src_filepath.exists()
+    assert src_filepath.read_bytes() == contents
+
+
+def test_copy_dir_onto_itself_keeps_files(create_dir):
+    contents = {filepath: filepath.read_bytes() for filepath in create_dir.glob("**/*") if filepath.is_file()}
+    hardlink_copy_dir(create_dir, create_dir)
+    for filepath, data in contents.items():
+        assert filepath.exists()
+        assert filepath.read_bytes() == data
+
+
+def test_copy_dir_into_itself_raises(create_dir):
+    with pytest.raises(ValueError, match="inside source directory"):
+        hardlink_copy_dir(create_dir, create_dir / "nested_copy")
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-s", "test/common/test_hardlink_copy.py"]))
