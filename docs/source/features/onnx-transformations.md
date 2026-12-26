@@ -1151,6 +1151,8 @@ Decomposes RotaryEmbedding operator to standard ONNX operators (RoPE). This surg
 
 The RotaryEmbedding function applies rotary position encoding transformations to the real and imaginary parts of input vectors.
 
+The example below is for a 4D input `[batch, num_heads, seq, head_size]`. A 3D input `[batch, seq, hidden_size]` is reshaped to `[batch, seq, num_heads, head_size]` first and reshaped back at the end.
+
 Reference: https://github.com/microsoft/onnxruntime/blob/main/onnxruntime/core/graph/contrib_ops/contrib_defs.cc
 
 #### Example
@@ -1291,9 +1293,6 @@ Replaced pattern:
                       |                             |
                       v                             v
                 [cos_cache] --> Gather       [sin_cache] --> Gather
-                                  |                             |
-                                  v                             v
-                               Reshape                       Reshape
                                   |                             |
 [Input] --> Split ----------------+-----------------------------+
               |       |                             |
