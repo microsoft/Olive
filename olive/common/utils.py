@@ -491,6 +491,13 @@ def hardlink_copy_file(src, dst, *, follow_symlinks=True):
     if dst.is_dir():
         dst = Path(dst) / src.name
 
+    if dst.exists() and dst.samefile(src):
+        # Source and destination are the same file. Unlinking the destination
+        # below would delete the only copy, so there is nothing to do: the
+        # destination already holds exactly the source content.
+        logger.debug("Source %s and destination %s are the same file. Skipping copy.", src, dst)
+        return
+
     if dst.exists():
         logger.debug("Destination %s already exists. Removing.", dst)
         dst.unlink()
@@ -512,9 +519,12 @@ def hardlink_copy_dir(src_dir, dst_dir, **kwargs):
 
     All kwargs are the same as shutil.copytree except for copy_function which is not supported.
     """
-    # TODO(olivedevteam): What if dst_dir is a sub-directory of src_dir?
-    # i.e. dst_dir.is_relative_to(src_dir) == True
-    # Unsure if even shutil.copytree handles this scenario gracefully!!
+    src_path = Path(src_dir).resolve()
+    dst_path = Path(dst_dir).resolve()
+    if dst_path != src_path and dst_path.is_relative_to(src_path):
+        # Copying a directory into itself would keep creating nested copies
+        # of the destination inside the source.
+        raise ValueError(f"Destination directory {dst_path} is inside source directory {src_path}.")
 
     if kwargs.pop("copy_function", None) is not None:
         logger.warning("copy_function is not supported for hardlink_copy_dir. Ignoring.")
