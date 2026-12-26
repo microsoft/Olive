@@ -3091,6 +3091,48 @@ def test_pow_reducesum_pow_div_to_lpnorm_keeps_shared_norm(tmp_path):
     assert "LpNormalization" not in [node.op_type for node in output_model.load_model().graph.node]
 
 
+@pytest.mark.parametrize("case", ["exp2_rank", "exp_half_rank", "axes_input"])
+def test_pow_reducesum_pow_div_to_lpnorm_skips_unsupported_inputs(tmp_path, case):
+    # setup: an exponent that adds a dimension, or axes that can be overridden at run time
+    x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 3])
+    out = helper.make_tensor_value_info("out", TensorProto.FLOAT, None)
+    exp2 = np.full([1, 1, 1] if case == "exp2_rank" else [], 2.0, dtype=np.float32)
+    exp_half = np.full([1, 1, 1] if case == "exp_half_rank" else [], 0.5, dtype=np.float32)
+    axes = np.array([2 if case == "exp2_rank" else 1], dtype=np.int64)
+    inputs, data = [x], {"x": np.random.default_rng(0).standard_normal([2, 3]).astype(np.float32)}
+    if case == "axes_input":
+        inputs.append(helper.make_tensor_value_info("axes", TensorProto.INT64, [1]))
+        data["axes"] = np.array([0], dtype=np.int64)
+    nodes = [
+        helper.make_node("Pow", ["x", "exp2"], ["p2"]),
+        helper.make_node("ReduceSum", ["p2", "axes"], ["s"]),
+        helper.make_node("Pow", ["s", "exp_half"], ["ph"]),
+        helper.make_node("Div", ["x", "ph"], ["out"]),
+    ]
+    initializers = [
+        numpy_helper.from_array(exp2, name="exp2"),
+        numpy_helper.from_array(exp_half, name="exp_half"),
+        numpy_helper.from_array(axes, name="axes"),
+    ]
+    graph = helper.make_graph(nodes, "lpnorm-graph", inputs, [out], initializer=initializers)
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+    model.ir_version = 10
+    model_path = tmp_path / "model.onnx"
+    onnx.save(model, model_path)
+    p = create_pass_from_dict(
+        GraphSurgeries, {"surgeries": [{"surgeon": "PowReduceSumPowDiv2LpNorm"}]}, disable_search=True
+    )
+
+    # execute
+    output_model = p.run(ONNXModelHandler(model_path=str(model_path)), str(tmp_path / "onnx"))
+
+    # assert
+    assert "LpNormalization" not in [node.op_type for node in output_model.load_model().graph.node]
+    expected = InferenceSession(str(model_path), providers=["CPUExecutionProvider"]).run(None, data)[0]
+    actual = InferenceSession(output_model.model_path, providers=["CPUExecutionProvider"]).run(None, data)[0]
+    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
+
+
 def test_quantize_embedding_int8(tmp_path):
     # setup: an embed_tokens Gather over an FP16 weight (hidden divisible by 32)
     model_path = tmp_path / "model.onnx"

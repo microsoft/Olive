@@ -1543,7 +1543,8 @@ class PowReduceSumPowDiv2LpNorm(Surgeon):
 
         axes = sum_node.attributes.get_ints("axes", None)
         if axes is None and len(sum_node.inputs) > 1 and sum_node.inputs[1] is not None:
-            if sum_node.inputs[1].const_value is None:
+            # an axes initializer that is also a graph input can be overridden at run time
+            if sum_node.inputs[1].const_value is None or sum_node.inputs[1].is_graph_input():
                 return None
             axes = sum_node.inputs[1].const_value.numpy().ravel().tolist()
         if axes:
@@ -1619,6 +1620,12 @@ class PowReduceSumPowDiv2LpNorm(Surgeon):
                 continue
 
             if div_node.inputs[0] is not pow2_node.inputs[0]:
+                continue
+
+            # An exponent with more dimensions than the input adds dimensions, LpNormalization does not
+            input_shape = pow2_node.inputs[0].shape
+            input_rank = 1 if input_shape is None else len(input_shape)
+            if any(node.inputs[1].const_value.numpy().ndim > input_rank for node in (pow2_node, pow_half_node)):
                 continue
 
             axis = self._get_norm_axis(sum_node)
