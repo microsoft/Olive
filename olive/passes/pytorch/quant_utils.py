@@ -1189,7 +1189,7 @@ class QuantInfo:
 
 
 class _StopCalibrationForwardError(Exception):
-    """Stop the model forward after capturing the first decoder layer's inputs."""
+    """Stop the model forward once the decoder inputs have been captured."""
 
 
 @torch.no_grad()
@@ -1229,8 +1229,8 @@ def get_layer_inputs_for_calibration(
                 layer_kwargs.append({**kwargs, **captured})
                 raise _StopCalibrationForwardError
 
-            first_layer = wrapper.get_layers(return_name=False)[0]
-            hook = first_layer.register_forward_pre_hook(store_input_hook, with_kwargs=True)
+            capture_module = wrapper.get_layerwise_capture_module()
+            hook = capture_module.register_forward_pre_hook(store_input_hook, with_kwargs=True)
             stack.callback(hook.remove)
             dataset = (
                 get_calibration_dataset(model, data_config) if calibration_dataset is None else calibration_dataset

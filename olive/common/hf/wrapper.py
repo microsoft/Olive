@@ -4,6 +4,7 @@
 # --------------------------------------------------------------------------
 import logging
 from contextlib import ExitStack, contextmanager
+from functools import partial
 from typing import TYPE_CHECKING, Callable, Optional, Union
 
 import torch
@@ -494,6 +495,7 @@ class ModelWrapper:
     # no entries in the module-path mappings above and therefore uses the flat "default"
     # paths. Maps ``VL model_type -> text-only model_type``.
     TEXT_ONLY_MODEL_TYPES = {"qwen3_5_moe": "qwen3_5_moe_text"}
+    _QWEN35_MOE = {"qwen3_5_moe", "qwen3_5_moe_text"}
 
     def __init__(self, config: Union[PretrainedConfig, dict]):
         self.config = config if isinstance(config, PretrainedConfig) else PretrainedConfig.from_dict(config)
@@ -589,9 +591,58 @@ class ModelWrapper:
             )
         return modules
 
+    def get_layerwise_capture_module(self) -> nn.Module:
+        """Stop before the first decoder, or just after the pass-through blocks for hybrid Qwen."""
+        if self.model_type in self._QWEN35_MOE:
+            return self.get_pre_head_layernorm(return_name=False)
+        return self.get_layers(return_name=False)[0]
+
+    @contextmanager
+    def _capture_qwen35_moe_inputs(self):
+        """Let the native text model dispatch its causal and recurrent masks without running the experts."""
+        layers = self.get_layers(return_name=False)
+        # Hooks on a pass-through block or the stop point could change the initial hidden states.
+        for module in (*layers, self.get_layerwise_capture_module()):
+            # PyTorch has no public hook-enumeration API.
+            # pylint: disable-next=protected-access
+            if module._forward_hooks or module._forward_pre_hooks or hasattr(module, "_hf_hook"):
+                raise ValueError("Qwen3.5 MoE calibration does not support hooked decoder layers or final norm.")
+
+        captured = {}
+
+        def disable_cache(_module, args, kwargs):
+            if kwargs.get("past_key_values") is not None or kwargs.get("cache") is not None:
+                raise ValueError("Qwen3.5 MoE calibration requires cache and past_key_values to be None.")
+            captured["_olive_layer_inputs"] = []
+            return args, {**kwargs, "use_cache": False}
+
+        def capture(index, hidden_states, *args, **kwargs):
+            # Qwen builds masks and rotary embeddings once, before the decoder loop. Each
+            # block returns a single tensor, so the initial states can pass through unchanged.
+            inputs = captured["_olive_layer_inputs"]
+            if index != len(inputs):
+                raise RuntimeError("Qwen3.5 MoE calibration requires decoder layers to run once in order.")
+            inputs.append((args, kwargs))
+            return hidden_states
+
+        with ExitStack() as stack:
+            stack.callback(self.model.register_forward_pre_hook(disable_cache, with_kwargs=True).remove)
+            for index, layer in enumerate(layers):
+                if "forward" in layer.__dict__:
+                    stack.callback(setattr, layer, "forward", layer.forward)
+                else:
+                    stack.callback(delattr, layer, "forward")
+                layer.forward = partial(capture, index)
+            yield captured
+
     @contextmanager
     def capture_layerwise_inputs(self):
-        """Capture Gemma 4's full PLE, rotary, and mask inputs before the first layer."""
+        """Collect model-specific decoder inputs for each calibration sample."""
+        if self.model_type in self._QWEN35_MOE:
+            with self._capture_qwen35_moe_inputs() as captured:
+                yield captured
+            return
+
         captured = {}
         if self.model_type not in {"gemma4", "gemma4_text"}:
             yield captured
@@ -636,7 +687,13 @@ class ModelWrapper:
     def prepare_layerwise_inputs(
         self, layer_idx: int, hidden_states: torch.Tensor, args: tuple, kwargs: dict
     ) -> tuple[tuple, dict]:
-        """Select layer-specific Gemma 4 inputs while preserving each sample's shared KV state."""
+        """Select layer-specific inputs while preserving each sample's shared state."""
+        if self.model_type in self._QWEN35_MOE:
+            inputs = kwargs["_olive_layer_inputs"]
+            if len(inputs) != self.num_hidden_layers:
+                raise RuntimeError("Qwen3.5 MoE calibration did not capture every decoder layer.")
+            return inputs[layer_idx]
+
         if self.model_type not in {"gemma4", "gemma4_text"}:
             return args, kwargs
 

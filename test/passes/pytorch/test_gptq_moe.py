@@ -11,7 +11,8 @@ config (no hub checkpoints), following the precedent in ``test_rtn.py``.
 
 import logging
 import threading
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -31,7 +32,7 @@ from olive.passes.pytorch.moe_calib import (
     _register_calib_implementation,
     check_moe_gptq_support,
 )
-from olive.passes.pytorch.quant_utils import QuantInfo
+from olive.passes.pytorch.quant_utils import QuantInfo, get_layer_inputs_for_calibration, run_layer
 
 # Representative K-last architectures covered by the end-to-end tests.
 TESTED_MOE_MODEL_TYPES = [
@@ -65,6 +66,27 @@ def build_tiny_moe_model(model_type: str) -> torch.nn.Module:
         "num_key_value_heads": 2,
         "intermediate_size": 32,
     }
+    if model_type in {"qwen3_5_moe_text", "qwen3_5_moe"}:
+        text = tf.Qwen3_5MoeTextConfig(
+            **common,
+            moe_intermediate_size=16,
+            shared_expert_intermediate_size=16,
+            num_experts=NUM_EXPERTS,
+            num_experts_per_tok=2,
+            head_dim=16,
+            linear_key_head_dim=8,
+            linear_value_head_dim=8,
+            linear_num_key_heads=2,
+            linear_num_value_heads=2,
+            layer_types=["linear_attention", "full_attention"],
+            experts_implementation="eager",
+        )
+        if model_type == "qwen3_5_moe_text":
+            return tf.Qwen3_5MoeForCausalLM(text).eval()
+        vision = tf.Qwen3_5MoeVisionConfig(
+            depth=1, hidden_size=32, intermediate_size=64, num_heads=4, out_hidden_size=32, num_position_embeddings=16
+        )
+        return tf.Qwen3_5MoeForConditionalGeneration(tf.Qwen3_5MoeConfig(text_config=text, vision_config=vision)).eval()
     builders = {
         "qwen2_moe": lambda: tf.Qwen2MoeForCausalLM(
             tf.Qwen2MoeConfig(
@@ -424,6 +446,97 @@ def test_session_create_returns_none_for_dense_model():
         vocab_size=32, hidden_size=32, intermediate_size=64, num_hidden_layers=1, num_attention_heads=2
     )
     assert MoeCalibrationSession.create(ModelWrapper.from_model(LlamaForCausalLM(config))) is None
+
+
+@pytest.mark.parametrize("model_type", ["qwen3_5_moe_text", "qwen3_5_moe"])
+@pytest.mark.parametrize("attention", ["eager", "sdpa"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@torch.no_grad()
+def test_qwen35_moe_layerwise_replay_matches_native_forward(model_type, attention, dtype):
+    """Every decoder must receive its native mask, including on a padded batch."""
+    model = build_tiny_moe_model(model_type).to(dtype)
+    model.set_attn_implementation(attention)
+    assert model.config.get_text_config()._attn_implementation == attention
+    wrapper = ModelWrapper.from_model(model)
+    layers = wrapper.get_layers(False)
+    samples = [
+        {"input_ids": torch.tensor([[1, 2, 3]]), "use_cache": True},
+        {
+            "input_ids": torch.tensor([[0, 0, 3, 4, 5], [1, 2, 3, 4, 5]]),
+            "attention_mask": torch.tensor([[0, 0, 1, 1, 1], [1, 1, 1, 1, 1]]),
+        },
+    ]
+    original_samples = deepcopy(samples)
+    original_cache = model.config.get_text_config().use_cache
+    expected = {layer: [] for layer in layers}
+
+    def record(layer, args, kwargs, output):
+        expected[layer].append((args, kwargs, output))
+
+    with ExitStack() as stack:
+        for layer in layers:
+            stack.callback(layer.register_forward_hook(record, with_kwargs=True).remove)
+        for sample in samples:
+            model(**{**sample, "use_cache": False})
+
+    for _ in range(2):
+        states, args, kwargs = get_layer_inputs_for_calibration(None, wrapper, None, "cpu", samples)
+        assert len(states) == len(samples)
+        for index, layer in enumerate(layers):
+            prepared = [
+                wrapper.prepare_layerwise_inputs(index, state, a, kw)
+                for state, a, kw in zip(states, args, kwargs, strict=True)
+            ]
+            for state, (a, kw), (native_args, native_kwargs, _) in zip(states, prepared, expected[layer], strict=True):
+                torch.testing.assert_close(((state, *a), kw), (native_args, native_kwargs), rtol=0, atol=0)
+            states = run_layer(layer, states, [a for a, _ in prepared], [kw for _, kw in prepared], return_output=True)
+            torch.testing.assert_close(states, [out for _, _, out in expected[layer]], rtol=0, atol=0)
+    torch.testing.assert_close(samples, original_samples, rtol=0, atol=0)
+    assert model.config.get_text_config().use_cache is original_cache
+
+
+@pytest.mark.parametrize("key", ["past_key_values", "cache"])
+def test_qwen35_moe_capture_rejects_empty_cache_and_restores_model(key):
+    from transformers import DynamicCache
+
+    model = build_tiny_moe_model("qwen3_5_moe_text")
+    wrapper = ModelWrapper.from_model(model)
+    sample = {"input_ids": torch.tensor([[1, 2, 3]])}
+    original = model.model.layers[0].forward
+    model.model.layers[0].forward = original
+    with pytest.raises(ValueError, match="cache"):
+        get_layer_inputs_for_calibration(None, wrapper, None, "cpu", [sample, {**sample, key: DynamicCache()}])
+
+    assert model.model.layers[0].forward is original
+    assert "forward" not in model.model.layers[1].__dict__
+    assert not model._forward_pre_hooks
+    assert not model.model.norm._forward_pre_hooks
+    assert torch.isfinite(model(**sample, use_cache=False).logits).all()
+
+
+@pytest.mark.parametrize("target", ["model.layers.1", "model.norm"])
+def test_qwen35_moe_capture_preserves_existing_decoder_hooks(target):
+    model = build_tiny_moe_model("qwen3_5_moe_text")
+    wrapper = ModelWrapper.from_model(model)
+    module = model.get_submodule(target)
+    with module.register_forward_pre_hook(lambda *_: None) as handle:
+        with pytest.raises(ValueError, match="hooked decoder"):
+            get_layer_inputs_for_calibration(None, wrapper, None, "cpu", [])
+        assert handle.id in module._forward_pre_hooks
+        assert "forward" not in model.model.layers[0].__dict__
+
+
+def test_qwen35_moe_capture_rejects_out_of_order_dispatch(monkeypatch):
+    model = build_tiny_moe_model("qwen3_5_moe_text")
+    wrapper = ModelWrapper.from_model(model)
+
+    def skip_first_layer(input_ids, **_kwargs):
+        return model.model.layers[1](model.model.embed_tokens(input_ids))
+
+    monkeypatch.setattr(model, "forward", skip_first_layer)
+    with pytest.raises(RuntimeError, match="once in order"):
+        get_layer_inputs_for_calibration(None, wrapper, None, "cpu", [{"input_ids": torch.tensor([[1, 2]])}])
+    assert all("forward" not in layer.__dict__ for layer in model.model.layers)
 
 
 # ---------------------------------------------------------------------------
@@ -1013,7 +1126,7 @@ def test_rtn_fallback_weights_are_on_grid_before_true_sequential_rerun():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("model_type", TESTED_MOE_MODEL_TYPES)
+@pytest.mark.parametrize("model_type", [*TESTED_MOE_MODEL_TYPES, "qwen3_5_moe_text"])
 @pytest.mark.usefixtures("_patched_calibration_dataset")
 def test_gptq_moe_end_to_end(tmp_path: Path, model_type: str):
     """The real ``Gptq`` pass quantizes fused expert weights for every tested model."""
