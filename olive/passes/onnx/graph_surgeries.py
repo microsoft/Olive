@@ -1526,11 +1526,37 @@ class SimplifiedLayerNormToL2Norm(Surgeon):
 class PowReduceSumPowDiv2LpNorm(Surgeon):
     """Merge Pow ReduceSum Pow Div pattern to L2Norm.
 
-    Below pattern is replaced with LpNormalization (p=2, axis=-1):
+    Below pattern is replaced with LpNormalization (p=2), using the axis of the ReduceSum:
     [Root] --> Pow --> ReduceSum --> Pow -- Div
         |                                    |
         +------------------------------------+
+
+    LpNormalization works on one axis and keeps it, so a ReduceSum over several axes or with
+    keepdims=0 is left unchanged.
     """
+
+    @staticmethod
+    def _get_norm_axis(sum_node: ir.Node) -> int | None:
+        """Return the only axis that the ReduceSum reduces, or None if LpNormalization cannot express it."""
+        if sum_node.attributes.get_int("keepdims", 1) != 1:
+            return None
+
+        axes = sum_node.attributes.get_ints("axes", None)
+        if axes is None and len(sum_node.inputs) > 1 and sum_node.inputs[1] is not None:
+            if sum_node.inputs[1].const_value is None:
+                return None
+            axes = sum_node.inputs[1].const_value.numpy().ravel().tolist()
+        if axes:
+            return int(axes[0]) if len(axes) == 1 else None
+
+        if sum_node.attributes.get_int("noop_with_empty_axes", 0):
+            return None
+
+        # Without axes every dimension is reduced. That is the same as the last axis if all others are 1.
+        shape = sum_node.inputs[0].shape or sum_node.inputs[0].producer().inputs[0].shape
+        if shape is not None and len(shape) > 0 and all(dim == 1 for dim in shape[:-1]):
+            return -1
+        return None
 
     def find_lp_norm_pattern(self, graph: ir.Graph):
         matches = []
@@ -1585,8 +1611,22 @@ class PowReduceSumPowDiv2LpNorm(Surgeon):
             if not (is_const_pow(pow2_node, 2.0) and is_const_pow(pow_half_node, 0.5)):
                 continue
 
+            # The nodes in between are removed, so nothing else may use their outputs
+            if any(
+                len(node.outputs[0].uses()) != 1 or node.outputs[0].is_graph_output()
+                for node in (pow_half_node, sum_node, pow2_node)
+            ):
+                continue
+
+            if div_node.inputs[0] is not pow2_node.inputs[0]:
+                continue
+
+            axis = self._get_norm_axis(sum_node)
+            if axis is None:
+                continue
+
             # Save matched nodes
-            matches.append((div_node, pow_half_node, sum_node, pow2_node))
+            matches.append((div_node, pow_half_node, sum_node, pow2_node, axis))
 
         return matches
 
@@ -1594,7 +1634,7 @@ class PowReduceSumPowDiv2LpNorm(Surgeon):
         graph = model.graph
         matches = self.find_lp_norm_pattern(graph)
         logger.info("Replacing %d instance of the pattern with LpNorm", len(matches))
-        for div_node, pow_half_node, sum_node, pow2_node in matches:
+        for div_node, pow_half_node, sum_node, pow2_node, axis in matches:
             input_value = pow2_node.inputs[0]
             output_value = div_node.outputs[0]
 
@@ -1602,7 +1642,7 @@ class PowReduceSumPowDiv2LpNorm(Surgeon):
                 "",
                 "LpNormalization",
                 inputs=[input_value],
-                attributes=[ir.AttrInt64("p", 2), ir.AttrInt64("axis", -1)],
+                attributes=[ir.AttrInt64("p", 2), ir.AttrInt64("axis", axis)],
                 num_outputs=1,
                 name=div_node.name + "_lp_norm",
             )

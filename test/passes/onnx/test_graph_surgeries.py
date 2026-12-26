@@ -3012,6 +3012,85 @@ def test_pow_reducesum_pow_div_to_lpnorm(tmp_path):
     assert "Pow" not in op_types
 
 
+@pytest.mark.parametrize(
+    ("axes", "keepdims", "fused"),
+    [([-1], 1, True), ([1], 1, True), ([2], 1, True), ([2, 3], 1, False), (None, 1, False), ([3], 0, False)],
+)
+@pytest.mark.parametrize("opset", [11, 18])
+def test_pow_reducesum_pow_div_to_lpnorm_axes(tmp_path, axes, keepdims, fused, opset):
+    # setup: the size of the first three dims is 3 so that keepdims=0 still broadcasts
+    shape = [3, 3, 3, 3]
+    x = helper.make_tensor_value_info("x", TensorProto.FLOAT, shape)
+    out = helper.make_tensor_value_info("out", TensorProto.FLOAT, shape)
+    initializers = [
+        numpy_helper.from_array(np.array(2.0, dtype=np.float32), name="exp2"),
+        numpy_helper.from_array(np.array(0.5, dtype=np.float32), name="exp_half"),
+    ]
+    sum_inputs, sum_attrs = ["p2"], {"keepdims": keepdims}
+    if axes is not None and opset < 13:
+        sum_attrs["axes"] = axes
+    elif axes is not None:
+        sum_inputs.append("axes")
+        initializers.append(numpy_helper.from_array(np.array(axes, dtype=np.int64), name="axes"))
+    nodes = [
+        helper.make_node("Pow", ["x", "exp2"], ["p2"]),
+        helper.make_node("ReduceSum", sum_inputs, ["s"], **sum_attrs),
+        helper.make_node("Pow", ["s", "exp_half"], ["ph"]),
+        helper.make_node("Div", ["x", "ph"], ["out"]),
+    ]
+    graph = helper.make_graph(nodes, "lpnorm-graph", [x], [out], initializer=initializers)
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)])
+    model.ir_version = 10
+    model_path = tmp_path / "model.onnx"
+    onnx.save(model, model_path)
+    p = create_pass_from_dict(
+        GraphSurgeries, {"surgeries": [{"surgeon": "PowReduceSumPowDiv2LpNorm"}]}, disable_search=True
+    )
+
+    # execute
+    output_model = p.run(ONNXModelHandler(model_path=str(model_path)), str(tmp_path / "onnx"))
+
+    # assert
+    op_types = [node.op_type for node in output_model.load_model().graph.node]
+    assert ("LpNormalization" in op_types) == fused
+    data = {"x": np.random.default_rng(0).standard_normal(shape).astype(np.float32)}
+    expected = InferenceSession(str(model_path), providers=["CPUExecutionProvider"]).run(None, data)[0]
+    actual = InferenceSession(output_model.model_path, providers=["CPUExecutionProvider"]).run(None, data)[0]
+    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
+
+
+def test_pow_reducesum_pow_div_to_lpnorm_keeps_shared_norm(tmp_path):
+    # setup: the norm is also a model output, so the nodes that compute it must stay
+    x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 4])
+    out = helper.make_tensor_value_info("out", TensorProto.FLOAT, [2, 4])
+    norm = helper.make_tensor_value_info("norm", TensorProto.FLOAT, [2, 1])
+    initializers = [
+        numpy_helper.from_array(np.array(2.0, dtype=np.float32), name="exp2"),
+        numpy_helper.from_array(np.array(0.5, dtype=np.float32), name="exp_half"),
+        numpy_helper.from_array(np.array([-1], dtype=np.int64), name="axes"),
+    ]
+    nodes = [
+        helper.make_node("Pow", ["x", "exp2"], ["p2"]),
+        helper.make_node("ReduceSum", ["p2", "axes"], ["s"]),
+        helper.make_node("Pow", ["s", "exp_half"], ["norm"]),
+        helper.make_node("Div", ["x", "norm"], ["out"]),
+    ]
+    graph = helper.make_graph(nodes, "lpnorm-graph", [x], [out, norm], initializer=initializers)
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+    model_path = tmp_path / "model.onnx"
+    onnx.save(model, model_path)
+    p = create_pass_from_dict(
+        GraphSurgeries, {"surgeries": [{"surgeon": "PowReduceSumPowDiv2LpNorm"}]}, disable_search=True
+    )
+
+    # execute
+    output_model = p.run(ONNXModelHandler(model_path=str(model_path)), str(tmp_path / "onnx"))
+
+    # assert
+    onnx.checker.check_model(output_model.load_model())
+    assert "LpNormalization" not in [node.op_type for node in output_model.load_model().graph.node]
+
+
 def test_quantize_embedding_int8(tmp_path):
     # setup: an embed_tokens Gather over an FP16 weight (hidden divisible by 32)
     model_path = tmp_path / "model.onnx"
