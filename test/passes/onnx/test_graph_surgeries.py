@@ -2894,6 +2894,125 @@ def test_decompose_rotary_embedding(tmp_path):
     np.testing.assert_allclose(actual_output, expected_output, rtol=1e-5, atol=1e-6)
 
 
+@pytest.mark.parametrize("interleaved", [0, 1])
+@pytest.mark.parametrize("use_offset", [False, True])
+@pytest.mark.parametrize(
+    ("input_shape", "rotary_dim", "attrs"),
+    [
+        ([2, 4, 6, 8], 8, {}),
+        ([2, 4, 6, 8], 8, {"num_heads": 4, "rotary_embedding_dim": 8}),
+        ([2, 4, 6, 8], 4, {"num_heads": 4, "rotary_embedding_dim": 4}),
+        ([2, 6, 32], 8, {}),
+        ([2, 6, 32], 8, {"num_heads": 4}),
+        ([2, 6, 32], 4, {"num_heads": 4, "rotary_embedding_dim": 4}),
+    ],
+)
+def test_decompose_rotary_embedding_multi_head(tmp_path, input_shape, rotary_dim, attrs, use_offset, interleaved):
+    # setup
+    batch_size, seq_len = input_shape[0], 6
+    if use_offset:
+        position_ids = np.array([3], dtype=np.int64)
+    else:
+        position_ids = np.stack([np.arange(seq_len) + i for i in range(batch_size)]).astype(np.int64)
+    angles = np.arange(16)[:, np.newaxis] / 100 ** (np.arange(0, rotary_dim, 2) / rotary_dim)
+    node = helper.make_node(
+        OpType.RotaryEmbedding,
+        inputs=["input", "position_ids", "cos_cache", "sin_cache"],
+        outputs=["output"],
+        domain=MSFT_DOMAIN,
+        interleaved=interleaved,
+        **attrs,
+    )
+    dynamic_shape = ["batch", *input_shape[1:]]
+    graph = helper.make_graph(
+        nodes=[node],
+        name="TestGraph",
+        inputs=[
+            helper.make_tensor_value_info("input", TensorProto.FLOAT, dynamic_shape),
+            helper.make_tensor_value_info("position_ids", TensorProto.INT64, [1] if use_offset else ["batch", seq_len]),
+        ],
+        outputs=[helper.make_tensor_value_info("output", TensorProto.FLOAT, dynamic_shape)],
+        initializer=[
+            numpy_helper.from_array(np.cos(angles).astype(np.float32), name="cos_cache"),
+            numpy_helper.from_array(np.sin(angles).astype(np.float32), name="sin_cache"),
+        ],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid(MSFT_DOMAIN, 1)])
+    model.ir_version = 10
+    model_path = tmp_path / "model.onnx"
+    onnx.save(model, model_path)
+    p = create_pass_from_dict(
+        GraphSurgeries, {"surgeries": [{"surgeon": "DecomposeRotaryEmbedding"}]}, disable_search=True
+    )
+
+    # execute
+    output_model = p.run(ONNXModelHandler(model_path=str(model_path)), str(tmp_path / "onnx"))
+
+    # assert
+    assert OpType.RotaryEmbedding not in {node.op_type for node in output_model.load_model().graph.node}
+    data = {
+        "input": np.random.default_rng(0).standard_normal(input_shape).astype(np.float32),
+        "position_ids": position_ids,
+    }
+    expected = InferenceSession(str(model_path), providers=["CPUExecutionProvider"]).run(None, data)[0]
+    actual = InferenceSession(output_model.model_path, providers=["CPUExecutionProvider"]).run(None, data)[0]
+    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("opset_version", [11, 21])
+@pytest.mark.parametrize("unknown_rank", [False, True])
+def test_decompose_rotary_embedding_single_head(tmp_path, unknown_rank, opset_version):
+    # setup
+    input_shape = [2, 6, 8]
+    angles = np.arange(16)[:, np.newaxis] / 100 ** (np.arange(0, 8, 2) / 8)
+    nodes = [
+        helper.make_node(
+            OpType.RotaryEmbedding,
+            inputs=["hidden" if unknown_rank else "input", "position_ids", "cos_cache", "sin_cache"],
+            outputs=["output"],
+            domain=MSFT_DOMAIN,
+        )
+    ]
+    if unknown_rank:
+        # shape inference does not know the output shape of contrib operators
+        nodes.insert(0, helper.make_node("FastGelu", inputs=["input"], outputs=["hidden"], domain=MSFT_DOMAIN))
+    graph = helper.make_graph(
+        nodes=nodes,
+        name="TestGraph",
+        inputs=[
+            helper.make_tensor_value_info("input", TensorProto.FLOAT, input_shape),
+            helper.make_tensor_value_info("position_ids", TensorProto.INT64, input_shape[:2]),
+        ],
+        outputs=[helper.make_tensor_value_info("output", TensorProto.FLOAT, None)],
+        initializer=[
+            numpy_helper.from_array(np.cos(angles).astype(np.float32), name="cos_cache"),
+            numpy_helper.from_array(np.sin(angles).astype(np.float32), name="sin_cache"),
+        ],
+    )
+    model = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", opset_version), helper.make_opsetid(MSFT_DOMAIN, 1)]
+    )
+    model.ir_version = 7
+    model_path = tmp_path / "model.onnx"
+    onnx.save(model, model_path)
+    p = create_pass_from_dict(
+        GraphSurgeries, {"surgeries": [{"surgeon": "DecomposeRotaryEmbedding"}]}, disable_search=True
+    )
+
+    # execute
+    output_model = p.run(ONNXModelHandler(model_path=str(model_path)), str(tmp_path / "onnx"))
+
+    # assert
+    assert OpType.RotaryEmbedding not in {node.op_type for node in output_model.load_model().graph.node}
+    data = {
+        "input": np.random.default_rng(0).standard_normal(input_shape).astype(np.float32),
+        "position_ids": np.array([np.arange(6), np.arange(6) + 1], dtype=np.int64),
+    }
+    expected = InferenceSession(str(model_path), providers=["CPUExecutionProvider"]).run(None, data)[0]
+    actual = InferenceSession(output_model.model_path, providers=["CPUExecutionProvider"]).run(None, data)[0]
+    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
+
+
 @patch("olive.passes.onnx.graph_surgeries.DeduplicateHashedInitializersPass")
 def test_deduplicate_hashed_initializers_pass_called(mock_dedup_pass, tmp_path):
     # setup

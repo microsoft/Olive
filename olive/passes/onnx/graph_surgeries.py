@@ -826,9 +826,6 @@ class DecomposeRotaryEmbedding(Surgeon):
                           v                             v
                     [cos_cache] --> Gather       [sin_cache] --> Gather
                                       |                             |
-                                      v                             v
-                                   Reshape                       Reshape
-                                      |                             |
     [Input] --> (Scale) --> Split ----+-----------------------------+
                               |       |                             |
                               v       v                             v
@@ -852,6 +849,8 @@ class DecomposeRotaryEmbedding(Surgeon):
                                       v
                                   [Output]
 
+    The input is [batch, num_heads, seq, head_size] or [batch, seq, hidden_size]. A 3D input is
+    reshaped to [batch, seq, num_heads, head_size] first and reshaped back at the end.
     """
 
     def __init__(self):
@@ -859,12 +858,22 @@ class DecomposeRotaryEmbedding(Surgeon):
         self._rule = pattern.RewriteRule(
             self._target_pattern,
             self._replacement_pattern,
+            self._has_known_rank,
         )
 
     def _target_pattern(self, op, x, position_ids, cos_cache, sin_cache):
         return op.RotaryEmbedding(
             x, position_ids, cos_cache, sin_cache, _domain=MSFT_DOMAIN, _outputs=["rotaryembedding_out"]
         )
+
+    def _has_known_rank(self, context, x, position_ids, rotaryembedding_out: ir.Value, **_) -> bool:
+        # the input rank is not needed for a single head
+        num_heads = rotaryembedding_out.producer().attributes.get_int("num_heads", 0)
+        x_supported = num_heads <= 1 if x.shape is None else len(x.shape) in (3, 4)
+        if not x_supported or position_ids.shape is None:
+            logger.warning("Skipping RotaryEmbedding: the shapes of its input and position_ids must be known.")
+            return False
+        return True
 
     def _replacement_pattern(self, op, x, position_ids, cos_cache, sin_cache, rotaryembedding_out: ir.Value):
         node = rotaryembedding_out.producer()
@@ -880,44 +889,57 @@ class DecomposeRotaryEmbedding(Surgeon):
         one_1d = op.Constant(value=ir.tensor([1], dtype=ir.DataType.INT64))
         two_1d = op.Constant(value=ir.tensor([2], dtype=ir.DataType.INT64))
 
-        # 1) gather cos/sin by position_ids
-        pos_flat = op.Reshape(position_ids, minus_one_1d)
-        cos_g = op.Gather(cos_cache, pos_flat, axis=0)
-        sin_g = op.Gather(sin_cache, pos_flat, axis=0)
-
-        # 2) apply scale if needed
+        # 1) apply scale if needed
         scaled = x
         if scale != 1.0:
             scale_t = op.Constant(value=ir.tensor(scale, dtype=ir.DataType.FLOAT))
             scaled = op.Mul(x, scale_t)
 
-        # 3) compute reshape dims for cos/sin
-        shape = op.Shape(scaled)  # [batch, seq, ...]
-        batch_dim = op.Gather(shape, zero_1d, axis=0)
-        if num_heads > 0:
-            num_heads_dim = op.Gather(shape, one_1d, axis=0)
-            seq_dim = op.Gather(shape, op.Constant(value=ir.tensor([2], dtype=ir.DataType.INT64)), axis=0)
-        else:
-            seq_dim = op.Gather(shape, one_1d, axis=0)
-
-        # compute coverage dim
-        if rotary_embedding_dim > 0:
-            if interleaved:
-                cov_dim = op.Constant(value=ir.tensor([rotary_embedding_dim], dtype=ir.DataType.INT64))
+        # 2) give 3D input its own head dimension: [batch, seq, num_heads, head_size]
+        is_unknown_rank = x.shape is None
+        is_4d = not is_unknown_rank and len(x.shape) == 4
+        if is_unknown_rank:
+            # single head: [batch, seq, head_size]
+            last_dim = op.Gather(op.Shape(x), minus_one_1d, axis=0)
+            scaled = op.Reshape(scaled, op.Concat(zero_1d, minus_one_1d, last_dim, axis=0))
+        elif not is_4d:
+            if num_heads > 0:
+                head_shape = op.Constant(value=ir.tensor([0, 0, num_heads, -1], dtype=ir.DataType.INT64))
             else:
-                cov_dim = op.Constant(value=ir.tensor([rotary_embedding_dim // 2], dtype=ir.DataType.INT64))
-        else:
-            last = op.Gather(shape, minus_one_1d, axis=0)
-            cov_dim = op.Div(last, two_1d)  # still 1D
+                # without num_heads, the caches cover the whole head
+                cache_width = op.Gather(op.Shape(cos_cache), one_1d, axis=0)
+                head_shape = op.Concat(zero_1d, zero_1d, minus_one_1d, op.Mul(cache_width, two_1d), axis=0)
+            scaled = op.Reshape(scaled, head_shape)
 
-        # build reshape shape (1D of length 4 or 3)
-        if num_heads > 0:
-            reshape_dims = op.Concat(batch_dim, num_heads_dim, seq_dim, cov_dim, axis=0)
+        # 3) gather cos/sin by position_ids and broadcast them over the heads
+        batch = 0  # keep the batch dimension of position_ids
+        if len(position_ids.shape) < 2:
+            # a single value is the position of the first token
+            batch = 1
+            seq_dim = op.Gather(op.Shape(scaled), two_1d if is_4d else one_1d, axis=0)
+            zero_s = op.Squeeze(zero_1d, zero_1d)
+            one_s = op.Squeeze(one_1d, zero_1d)
+            offsets = op.Range(zero_s, op.Squeeze(seq_dim, zero_1d), one_s)
+            position_ids = op.Add(offsets, position_ids)
+        if is_unknown_rank:
+            position_shape = [batch, -1]
         else:
-            reshape_dims = op.Concat(batch_dim, seq_dim, cov_dim, axis=0)
+            position_shape = [batch, 1, -1] if is_4d else [batch, -1, 1]
+        position_ids = op.Reshape(position_ids, op.Constant(value=ir.tensor(position_shape, dtype=ir.DataType.INT64)))
+        cos_r = op.Gather(cos_cache, position_ids, axis=0)
+        sin_r = op.Gather(sin_cache, position_ids, axis=0)
 
-        cos_r = op.Reshape(cos_g, reshape_dims)
-        sin_r = op.Reshape(sin_g, reshape_dims)
+        # only the first rotary_embedding_dim values of each head are rotated
+        not_rotated = None
+        if rotary_embedding_dim > 0 and not is_unknown_rank and (is_4d or num_heads > 0):
+            head_size = x.shape[-1]
+            if isinstance(head_size, int) and not is_4d:
+                head_size //= num_heads
+            if head_size != rotary_embedding_dim:
+                rotary_1d = op.Constant(value=ir.tensor([rotary_embedding_dim], dtype=ir.DataType.INT64))
+                end_1d = op.Constant(value=ir.tensor([np.iinfo(np.int64).max], dtype=ir.DataType.INT64))
+                not_rotated = op.Slice(scaled, rotary_1d, end_1d, minus_one_1d)
+                scaled = op.Slice(scaled, zero_1d, rotary_1d, minus_one_1d)
 
         # 4) split real/imag
         last_size = op.Gather(op.Shape(scaled), minus_one_1d, axis=0)  # [hidden_size]
@@ -952,13 +974,18 @@ class DecomposeRotaryEmbedding(Surgeon):
             stacked_r = op.Unsqueeze(out_r, minus_one_1d)
             stacked_i = op.Unsqueeze(out_i, minus_one_1d)
             concat_ri = op.Concat(stacked_r, stacked_i, axis=-1)
-            final = op.Reshape(concat_ri, op.Shape(x))
+            final = op.Reshape(concat_ri, op.Shape(scaled))
         else:
             final = op.Concat(out_r, out_i, axis=-1)
+        if not_rotated is not None:
+            final = op.Concat(final, not_rotated, axis=-1)
+        if not is_4d:
+            final = op.Reshape(final, op.Shape(x))
 
         return final
 
     def call_ir(self, model: ir.Model) -> ir.Model:
+        model = ShapeInferencePass()(model).model
         mod = rewriter.rewrite(model, pattern_rewrite_rules=[self._rule])
         logger.debug("Applied RotaryEmbedding lowering rewrite rule")
         return mod
