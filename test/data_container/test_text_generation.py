@@ -7,6 +7,7 @@ import logging
 import pytest
 import torch
 from datasets import Dataset
+from pydantic import ValidationError
 
 from olive.data.component.text_generation import TextGenStrategy, text_gen_pre_process
 
@@ -313,3 +314,46 @@ def test_text_gen_pre_process_does_not_warn_when_line_by_line_random_delivers_ma
     # assert
     assert len(result) == 4
     assert not caplog.records
+
+
+def format_example(example):
+    return f"a bb {example['text']}"
+
+
+def test_text_gen_pre_process_applies_text_formatting_func_when_callable():
+    # setup
+    kwargs = get_kwargs(
+        max_samples=None, max_seq_len=3, strategy=TextGenStrategy.LINE_BY_LINE, text_formatting_func=format_example
+    )
+
+    # execute
+    result = text_gen_pre_process(Dataset.from_dict({"text": ["ccc"]}), FakeTokenizer(), kwargs)
+
+    # assert
+    assert result[0][0]["input_ids"].tolist() == [1, 2, 3]
+
+
+def test_text_gen_pre_process_loads_text_formatting_func_from_user_script_when_name(tmp_path):
+    # setup
+    user_script = tmp_path / "formatting_user_script.py"
+    user_script.write_text("def format_row(example):\n    return 'a bb ' + example['text']\n")
+    kwargs = get_kwargs(
+        max_samples=None,
+        max_seq_len=3,
+        strategy=TextGenStrategy.LINE_BY_LINE,
+        user_script=str(user_script),
+        text_formatting_func="format_row",
+    )
+
+    # execute
+    result = text_gen_pre_process(Dataset.from_dict({"text": ["ccc"]}), FakeTokenizer(), kwargs)
+
+    # assert
+    assert result[0][0]["input_ids"].tolist() == [1, 2, 3]
+
+
+def test_text_gen_pre_process_raises_error_when_text_formatting_func_name_has_no_user_script():
+    kwargs = get_kwargs(max_samples=None, text_formatting_func="format_row")
+
+    with pytest.raises(ValidationError, match="user_script must be provided if text_formatting_func is a name string"):
+        text_gen_pre_process(make_dataset(num_rows=1, words_per_row=8), FakeTokenizer(), kwargs)
