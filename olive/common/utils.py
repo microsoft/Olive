@@ -12,6 +12,7 @@ import logging
 import os
 import pickle
 import platform
+import re
 import shlex
 import shutil
 import subprocess
@@ -726,9 +727,15 @@ def load_weights(path: Union[str, Path], file_format: Optional[WeightsFileFormat
     return weights
 
 
+_ESCAPE_SEQUENCE = re.compile(
+    r"\\(?:N\{[^}]*\}|U[0-9a-fA-F]{0,8}|u[0-9a-fA-F]{0,4}|x[0-9a-fA-F]{0,2}|[0-7]{1,3}|[\x00-\x7f])"
+)
+
+
 def unescaped_str(arg_str):
-    """Decode strings without escaping."""
-    return codecs.decode(arg_str, "unicode_escape")
+    r"""Decode escape sequences such as "\n" in a string, leaving all other characters unchanged."""
+    # unicode_escape treats non-escaped bytes as latin-1, which corrupts non-ASCII text if applied to the whole string
+    return _ESCAPE_SEQUENCE.sub(lambda match: codecs.decode(match.group(), "unicode_escape"), arg_str)
 
 
 def cleanup_memory():
