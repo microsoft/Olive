@@ -98,12 +98,7 @@ class TextGenParams(ConfigBase):
     @field_validator("text_formatting_func", mode="before")
     @classmethod
     def _check_text_formatting_func(cls, v, info):
-        # Create a simple object with name attribute for validate_object
-        class FieldInfo:
-            def __init__(self, name):
-                self.name = name
-
-        return validate_object(v, info.data, FieldInfo(info.field_name))
+        return validate_object(cls, v, info)
 
     @field_validator("text_cols", mode="before")
     @classmethod
