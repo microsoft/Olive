@@ -6,12 +6,17 @@
 
 from __future__ import annotations
 
+import logging
+
 import numpy as np
 import onnx_ir as ir
 from onnx_ir import tape
+from onnx_ir.passes.common import RemoveUnusedNodesPass, ShapeInferencePass
 from onnxscript.rewriter import pattern
 
 from olive.passes.onnx.graph_surgery.base import RewriteRuleSurgeon, Surgeon
+
+logger = logging.getLogger(__name__)
 
 # ONNXScript binds each rule's named pattern operands to its callbacks.
 # pylint: disable=arguments-differ
@@ -603,11 +608,161 @@ class StaticEmptyKV(RewriteRuleSurgeon):
         )
 
 
+def _is_standard_op(node: ir.Node, op_type: str) -> bool:
+    return node.op_type == op_type and node.domain in ("", "ai.onnx")
+
+
+def _select_nodes(graph: ir.Graph, op_type: str, node_names: list[str] | None) -> list[ir.Node]:
+    nodes = [node for node in graph if _is_standard_op(node, op_type)]
+    if node_names is None:
+        return nodes
+    by_name = {node.name: node for node in nodes}
+    missing = [name for name in node_names if name not in by_name]
+    if missing:
+        raise ValueError(f"{op_type} nodes not found: {missing}")
+    return [by_name[name] for name in node_names]
+
+
+class CompressToMaskedWhere(Surgeon):
+    """Replace a row-selecting Compress with a fixed-size Where that zeros the unselected rows.
+
+    ``Compress(x, condition, axis=a)`` returns only the slices of ``x`` along axis ``a`` where
+    ``condition`` is true, so its output length depends on the data. This surgeon replaces it with
+    ``Where(condition, x, 0)`` (``condition`` broadcast along every other axis): the output keeps the
+    full input length along ``a``, selected slices keep their values and unselected slices are zero.
+
+    When the true entries of ``condition`` form a prefix (for example a padding mask), the first
+    ``sum(condition)`` slices of the new output equal the Compress output and the rest are zero.
+
+    Only Compress nodes with an ``axis`` attribute, a known input rank and dtype, and a 1-D condition
+    whose length matches the input along ``axis`` (when both are static) are rewritten; others are
+    left unchanged with a warning.
+
+    Example usage:
+        {"surgeon": "CompressToMaskedWhere"}
+        {"surgeon": "CompressToMaskedWhere", "node_names": ["node_Compress_123"]}
+    """
+
+    def __init__(self, node_names: list[str] | None = None):
+        self.node_names = node_names
+
+    @staticmethod
+    def _unsupported_reason(node: ir.Node) -> str | None:
+        x = node.inputs[0]
+        condition = node.inputs[1] if len(node.inputs) > 1 else None
+        if condition is None:
+            return "missing condition"
+        if node.attributes.get("axis") is None:
+            return "no axis attribute (flattening Compress)"
+        if x is None or x.shape is None or x.dtype is None:
+            return "input rank or dtype is unknown"
+        if condition.shape is not None and len(condition.shape) != 1:
+            return "condition is not 1-D"
+        axis = node.attributes.get_int("axis")
+        rank = len(x.shape)
+        if not -rank <= axis < rank:
+            return f"axis {axis} is out of range for rank {rank}"
+        length = x.shape[axis % rank]
+        condition_length = condition.shape[0] if condition.shape is not None else None
+        if isinstance(length, int) and isinstance(condition_length, int) and condition_length != length:
+            return f"condition length {condition_length} differs from input length {length}"
+        return None
+
+    def call_ir(self, model: ir.Model) -> ir.Model:
+        nodes = _select_nodes(model.graph, "Compress", self.node_names)
+        if any(node.inputs[0] is None or node.inputs[0].shape is None or node.inputs[0].dtype is None for node in nodes):
+            # Converted models may lack value_info for intermediates; the rewrite needs rank and dtype.
+            model = ShapeInferencePass()(model).model
+            nodes = _select_nodes(model.graph, "Compress", self.node_names)
+        graph = model.graph
+        if not nodes:
+            logger.warning("CompressToMaskedWhere: no Compress node found")
+        for node in nodes:
+            if reason := self._unsupported_reason(node):
+                logger.warning("CompressToMaskedWhere: leaving %s unchanged: %s", node.name, reason)
+                continue
+            x, condition = node.inputs[0], node.inputs[1]
+            rank = len(x.shape)
+            axis = node.attributes.get_int("axis") % rank
+            builder = tape.Tape()
+            if rank > 1:
+                other_axes = [index for index in range(rank) if index != axis]
+                axes = builder.op("Constant", [], {"value": ir.tensor(np.array(other_axes, dtype=np.int64))})
+                condition = builder.op("Unsqueeze", [condition, axes])
+            zero = builder.op("Constant", [], {"value": ir.tensor(np.array(0, dtype=x.dtype.numpy()))})
+            output = builder.op("Where", [condition, x, zero])
+            ir.convenience.replace_nodes_and_values(
+                graph,
+                insertion_point=node,
+                old_nodes=[node],
+                new_nodes=builder.nodes,
+                old_values=[node.outputs[0]],
+                new_values=[output],
+            )
+            # replace_nodes_and_values copies the Compress output's type and shape (data-dependent
+            # length) onto the new value; the Where output keeps the full input shape instead.
+            output.dtype = x.dtype
+            output.shape = ir.Shape(list(x.shape))
+        RemoveUnusedNodesPass()(model)
+        return model
+
+
+class ReplaceValueWithConstant(Surgeon):
+    """Replace every use of a named tensor with a constant and drop the computation that produced it.
+
+    Use it when a model computes a size from its input data that should be fixed for static
+    execution, for example the pooling depth that the Gemma4 vision pooler computes from
+    ``pixel_position_ids`` before its OneHot. With the constant in place, downstream shapes become
+    static and ``DynamicToFixedShape`` can resolve them.
+
+    ``dtype`` defaults to the dtype of the replaced tensor (int64 when unknown); ``value`` may be a
+    scalar or a nested list.
+
+    Example usage:
+        {"surgeon": "ReplaceValueWithConstant", "value_name": "v_vision_encoder.pooler.Squeeze_1716", "value": 100}
+    """
+
+    def __init__(self, value_name: str, value, dtype: str | None = None):
+        self.value_name = value_name
+        self.value = value
+        self.dtype = dtype
+
+    def call_ir(self, model: ir.Model) -> ir.Model:
+        graph = model.graph
+        target = next(
+            (output for node in graph for output in node.outputs if output.name == self.value_name),
+            None,
+        )
+        if target is None:
+            raise ValueError(f"No node output named {self.value_name!r}")
+        if target.is_graph_output():
+            raise ValueError(f"{self.value_name!r} is a graph output; replacing it would change the model interface")
+        if self.dtype is not None:
+            np_dtype = np.dtype(self.dtype)
+        elif target.dtype is not None:
+            np_dtype = target.dtype.numpy()
+        else:
+            np_dtype = np.dtype(np.int64)
+        array = np.array(self.value, dtype=np_dtype)
+        builder = tape.Tape()
+        constant = builder.op("Constant", [], {"value": ir.tensor(array)})
+        constant.dtype = ir.DataType.from_numpy(array.dtype)
+        constant.shape = ir.Shape(list(array.shape))
+        constant.name = f"{self.value_name}_constant"
+        graph.insert_before(target.producer(), builder.nodes)
+        target.replace_all_uses_with(constant)
+        # The replaced computation is now dead; drop it.
+        RemoveUnusedNodesPass()(model)
+        return model
+
+
 __all__ = [
     "ClipToMinMax",
+    "CompressToMaskedWhere",
     "DecomposeAttention",
     "DecomposeOnnxRotaryEmbedding",
     "Rank4RMSNormToRank3",
+    "ReplaceValueWithConstant",
     "StaticEmptyKV",
     "TensorScatterToScatterND",
 ]
