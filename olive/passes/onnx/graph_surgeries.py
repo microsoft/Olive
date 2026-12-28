@@ -997,7 +997,14 @@ class SimplifiedLayerNormToRMSNorm(Surgeon):
                 continue
 
             inputs = list(node.inputs)
-            outputs = [output for output in node.outputs if output.name]
+            # Outputs are positional: [output, mean, inv_std_var, input_skip_bias_sum (Skip variant only)].
+            # mean/inv_std_var have no replacement in the decomposed subgraph; leave such nodes unchanged.
+            if any(
+                index < len(node.outputs) and (node.outputs[index].uses() or node.outputs[index].is_graph_output())
+                for index in (1, 2)
+            ):
+                logger.warning("SimplifiedLayerNormToRMSNorm: %s uses mean/inv_std_var outputs; skipped", node.name)
+                continue
 
             if op_type == "SkipSimplifiedLayerNormalization":
                 # Expect inputs: [input, skip, gamma]
@@ -1026,17 +1033,55 @@ class SimplifiedLayerNormToRMSNorm(Surgeon):
                 ln_input, gamma = inputs
 
             # The original primary output (normalized tensor)
-            ln_output = outputs[0]
+            ln_output = node.outputs[0]
 
-            ln_np_dtype = inputs[0].dtype.numpy() if inputs[0].dtype is not None else np.float32
+            # The new constants must match the computation dtype. Intermediate inputs often carry no
+            # type information, so fall back to the (initializer) weight and output before float32.
+            known_dtype = next(
+                (value.dtype for value in (inputs[0], gamma, ln_output) if value is not None and value.dtype is not None),
+                None,
+            )
+            ln_np_dtype = known_dtype.numpy() if known_dtype is not None else np.float32
+
+            # stash_type=1 (the default) means the original kernel normalizes in float32: for the Skip
+            # variant it also sums input + skip in float32 and only rounds the residual output. Doing the
+            # decomposed ops in float16/bfloat16 instead adds a rounding step per norm that accumulates
+            # across layers, so compute in float32 and cast the result back.
+            compute_in_float = node.attributes.get_int("stash_type", 1) == 1 and known_dtype in (
+                ir.DataType.FLOAT16,
+                ir.DataType.BFLOAT16,
+            )
+            compute_np_dtype = np.float32 if compute_in_float else ln_np_dtype
+            norm_input = ln_input
+            if compute_in_float and op_type == "SkipSimplifiedLayerNormalization":
+                # Normalize the float32 sum (as the fused kernel does); the float16 Add above still
+                # provides the rounded residual output.
+                float_sum_name = ProtoSurgeon.create_new_name(node.name, op_type, "FloatAdd")
+                float_sum_node = ir.Node(
+                    "",
+                    "Add",
+                    inputs=[
+                        self.cast_to_float(graph, root1, f"{float_sum_name}_CastInput"),
+                        self.cast_to_float(graph, root2, f"{float_sum_name}_CastSkip"),
+                    ],
+                    num_outputs=1,
+                    name=float_sum_name,
+                )
+                float_sum_node.outputs[0].name = f"{float_sum_name}_out"
+                graph.append(float_sum_node)
+                norm_input = float_sum_node.outputs[0]
+            elif compute_in_float:
+                norm_input = self.cast_to_float(
+                    graph, ln_input, ProtoSurgeon.create_new_name(node.name, op_type, "CastToFloat")
+                )
 
             pow_name = ProtoSurgeon.create_new_name(node.name, op_type, "Pow")
             pow_out = f"{pow_name}_out"
-            pow_const = self.add_initializer(graph, f"{pow_name}_const", np.array([2.0], dtype=ln_np_dtype))
+            pow_const = self.add_initializer(graph, f"{pow_name}_const", np.array([2.0], dtype=compute_np_dtype))
             pow_node = ir.Node(
                 "",
                 "Pow",
-                inputs=[ln_input, pow_const],
+                inputs=[norm_input, pow_const],
                 num_outputs=1,
                 name=pow_name,
             )
@@ -1069,10 +1114,12 @@ class SimplifiedLayerNormToRMSNorm(Surgeon):
             mean_node.outputs[0].name = mean_out
             graph.append(mean_node)
 
-            eps_value = 1e-06
+            eps_value = node.attributes.get_float("epsilon", 1e-06)
             add_eps_name = ProtoSurgeon.create_new_name(node.name, op_type, "AddEps")
             add_eps_out = f"{add_eps_name}_out"
-            eps_const = self.add_initializer(graph, f"{add_eps_name}_const", np.array([eps_value], dtype=ln_np_dtype))
+            eps_const = self.add_initializer(
+                graph, f"{add_eps_name}_const", np.array([eps_value], dtype=compute_np_dtype)
+            )
             add_eps_node = ir.Node(
                 "",
                 "Add",
@@ -1100,7 +1147,7 @@ class SimplifiedLayerNormToRMSNorm(Surgeon):
             div_node = ir.Node(
                 "",
                 "Div",
-                inputs=[ln_input, sqrt_node.outputs[0]],
+                inputs=[norm_input, sqrt_node.outputs[0]],
                 num_outputs=1,
                 name=div_name,
             )
@@ -1109,20 +1156,48 @@ class SimplifiedLayerNormToRMSNorm(Surgeon):
 
             mul_name = ProtoSurgeon.create_new_name(node.name, op_type, "Mul")
             mul_out = f"{mul_name}_out"
+            scale = gamma
+            if compute_in_float:
+                cast_gamma_node = ir.Node(
+                    "",
+                    "Cast",
+                    inputs=[gamma],
+                    attributes=[ir.AttrInt64("to", int(ir.DataType.FLOAT))],
+                    num_outputs=1,
+                    name=f"{mul_name}_CastGammaToFloat",
+                )
+                cast_gamma_node.outputs[0].name = f"{mul_name}_gamma_float"
+                graph.append(cast_gamma_node)
+                scale = cast_gamma_node.outputs[0]
             mul_node = ir.Node(
                 "",
                 "Mul",
-                inputs=[div_node.outputs[0], gamma],
+                inputs=[div_node.outputs[0], scale],
                 num_outputs=1,
                 name=mul_name,
             )
             mul_node.outputs[0].name = mul_out
             graph.append(mul_node)
+            norm_output = mul_node.outputs[0]
+            if compute_in_float:
+                cast_out_name = ProtoSurgeon.create_new_name(node.name, op_type, "CastBack")
+                cast_out_node = ir.Node(
+                    "",
+                    "Cast",
+                    inputs=[norm_output],
+                    attributes=[ir.AttrInt64("to", int(known_dtype))],
+                    num_outputs=1,
+                    name=cast_out_name,
+                )
+                cast_out_node.outputs[0].name = f"{cast_out_name}_out"
+                graph.append(cast_out_node)
+                norm_output = cast_out_node.outputs[0]
 
-            ln_output.replace_all_uses_with(mul_node.outputs[0], replace_graph_outputs=True)
+            ln_output.replace_all_uses_with(norm_output, replace_graph_outputs=True)
 
-            if op_type == "SkipSimplifiedLayerNormalization" and len(outputs) == 2:
-                outputs[1].replace_all_uses_with(skip_add_node.outputs[0], replace_graph_outputs=True)
+            if op_type == "SkipSimplifiedLayerNormalization" and len(node.outputs) > 3:
+                # input_skip_bias_sum (output 3) is the residual Add(input, skip).
+                node.outputs[3].replace_all_uses_with(skip_add_node.outputs[0], replace_graph_outputs=True)
 
             graph.remove(node)
             modified += 1
@@ -1140,6 +1215,20 @@ class SimplifiedLayerNormToRMSNorm(Surgeon):
         value = ir.Value(name=name, const_value=ir.tensor(array, name=name))
         graph.initializers[name] = value
         return value
+
+    @staticmethod
+    def cast_to_float(graph: ir.Graph, value: ir.Value, name: str) -> ir.Value:
+        cast_node = ir.Node(
+            "",
+            "Cast",
+            inputs=[value],
+            attributes=[ir.AttrInt64("to", int(ir.DataType.FLOAT))],
+            num_outputs=1,
+            name=name,
+        )
+        cast_node.outputs[0].name = f"{name}_out"
+        graph.append(cast_node)
+        return cast_node.outputs[0]
 
 
 class SimplifiedLayerNormToL2Norm(Surgeon):

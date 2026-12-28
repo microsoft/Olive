@@ -1014,8 +1014,49 @@ def test_simplifiedlayernorm_to_rmsnorm(tmp_path, all_ones):
     check_rmsnorm(str(tmp_path / "input_model.onnx"), onnx_model.model_path, hidden_size, 7)
 
 
+def test_simplifiedlayernorm_to_rmsnorm_float16_untyped_input(tmp_path):
+    # The norm input comes from an intermediate value without value_info, so its dtype is unknown
+    # to the surgeon; the new constants must still match the float16 computation.
+    hidden_size = 4
+    x = np.random.default_rng(0).standard_normal((1, 2, hidden_size)).astype(np.float16)
+    weight = np.random.default_rng(1).standard_normal(hidden_size).astype(np.float16)
+    graph = helper.make_graph(
+        nodes=[
+            helper.make_node("Identity", ["x"], ["x_copy"], name="copy"),
+            helper.make_node(
+                "SimplifiedLayerNormalization",
+                ["x_copy", "weight"],
+                ["y"],
+                name="layernorm/LayerNorm",
+                axis=-1,
+                epsilon=1e-6,
+                stash_type=1,
+            ),
+        ],
+        name="TestGraph",
+        inputs=[helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, 2, hidden_size])],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, 2, hidden_size])],
+        initializer=[numpy_helper.from_array(weight, name="weight")],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 20)])
+    model.ir_version = 10
+    onnx.save(model, str(tmp_path / "input_model.onnx"))
+
+    p = create_pass_from_dict(
+        GraphSurgeries,
+        {"surgeries": [{"surgeon": "SimplifiedLayerNormToRMSNorm"}]},
+        disable_search=True,
+    )
+    output_model = p.run(ONNXModelHandler(model_path=str(tmp_path / "input_model.onnx")), str(tmp_path / "output"))
+
+    expected = InferenceSession(str(tmp_path / "input_model.onnx"), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    actual = InferenceSession(output_model.model_path, providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    assert actual.dtype == np.float16
+    np.testing.assert_allclose(actual.astype(np.float32), expected.astype(np.float32), rtol=1e-2, atol=1e-2)
+
+
 @pytest.mark.parametrize("all_ones", [True, False])
-@pytest.mark.parametrize("output_skip_sum", [True, False])
+@pytest.mark.parametrize("output_skip_sum", [True, False, "all_outputs_named"])
 def test_simplifiedlayernorm_to_rmsnorm_skip(tmp_path, all_ones, output_skip_sum):
     # setup
     hidden_size = 3
@@ -1039,7 +1080,14 @@ def test_simplifiedlayernorm_to_rmsnorm_skip(tmp_path, all_ones, output_skip_sum
         onnx.helper.make_node(
             "SkipSimplifiedLayerNormalization",
             inputs=["x", "skip", "weight"],
-            outputs=["layernorm_output"] if not output_skip_sum else ["layernorm_output", "", "", "layernorm_skip_sum"],
+            outputs=(
+                ["layernorm_output"]
+                if not output_skip_sum
+                else ["layernorm_output", "", "", "layernorm_skip_sum"]
+                if output_skip_sum is True
+                # Exporters can name every output even when mean/inv_std_var are unused.
+                else ["layernorm_output", "layernorm_mean", "layernorm_inv_std_var", "layernorm_skip_sum"]
+            ),
             name="layernorm/LayerNorm",
             domain=MSFT_DOMAIN,
         ),
@@ -1079,7 +1127,7 @@ def test_simplifiedlayernorm_to_rmsnorm_skip(tmp_path, all_ones, output_skip_sum
         str(tmp_path / "input_model.onnx"),
         output_model.model_path,
         hidden_size,
-        8 + int(output_skip_sum),
+        8 + int(bool(output_skip_sum)),
         has_skip=True,
     )
 
