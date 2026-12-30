@@ -64,6 +64,8 @@ def test_lowering_module_registers_all_surgeons():
         lowering_surgeries.TensorScatterToScatterND,
         lowering_surgeries.DecomposeAttention,
         lowering_surgeries.StaticEmptyKV,
+        lowering_surgeries.CompressToMaskedWhere,
+        lowering_surgeries.ReplaceValueWithConstant,
     }
     assert {Surgeon.registry[surgeon.__name__.lower()] for surgeon in expected} == expected
 
@@ -860,3 +862,104 @@ def test_static_empty_kv_rejects_nonbatch_shape(tmp_path):
     assert counts["Shape"] == 1
     assert counts["ConstantOfShape"] == 1
     assert counts["CastLike"] == 1
+
+
+def _apply_surgery_with_params(tmp_path, model: ir.Model, surgery: dict, *, case: str = "model") -> ir.Model:
+    model_path = tmp_path / f"{case}.onnx"
+    ir.save(model, model_path)
+    graph_surgeries = create_pass_from_dict(
+        GraphSurgeries,
+        {"surgeries": [surgery], "remove_duplicate_initializers": False},
+        disable_search=True,
+    )
+    output_model = graph_surgeries.run(ONNXModelHandler(model_path=str(model_path)), str(tmp_path / f"{case}_output"))
+    return output_model.load_ir_model()
+
+
+def _compress_model(dtype: ir.DataType = ir.DataType.FLOAT16, *, axis: int | None = 0) -> ir.Model:
+    x = ir.Value(name="x", type=ir.TensorType(dtype), shape=ir.Shape(["rows", 4]))
+    mask = ir.Value(name="mask", type=ir.TensorType(ir.DataType.BOOL), shape=ir.Shape(["rows"]))
+    builder = ir.tape.Tape()
+    attributes = {} if axis is None else {"axis": axis}
+    output = builder.op("Compress", [x, mask], attributes)
+    output.name = "selected"
+    output.dtype = dtype
+    output.shape = ir.Shape(["selected_rows", 4] if axis is not None else ["selected_values"])
+    graph = ir.Graph(inputs=[x, mask], outputs=[output], nodes=builder.nodes, opset_imports={"": 24}, name="compress")
+    return ir.Model(graph, ir_version=10)
+
+
+@pytest.mark.parametrize("dtype", [ir.DataType.FLOAT16, ir.DataType.FLOAT])
+@pytest.mark.parametrize("valid", [0, 3, 6])
+def test_compress_to_masked_where_keeps_rows_and_zeros_the_rest(tmp_path, dtype, valid):
+    model = _compress_model(dtype)
+    lowered = _apply_surgery_with_params(tmp_path, model, {"surgeon": "CompressToMaskedWhere"})
+
+    counts = _counts(lowered)
+    assert counts.get("Compress", 0) == 0
+    assert counts["Where"] == 1
+    output = lowered.graph.outputs[0]
+    assert output.name == "selected"
+    assert output.dtype == dtype
+    assert [str(dim) for dim in output.shape] == ["rows", "4"]
+
+    x = np.arange(24, dtype=dtype.numpy()).reshape(6, 4) + 1
+    mask = np.arange(6) < valid
+    (result,) = _run(lowered, {"x": x, "mask": mask})
+    assert result.shape == (6, 4)
+    np.testing.assert_array_equal(result[:valid], x[:valid])
+    np.testing.assert_array_equal(result[valid:], np.zeros_like(x[valid:]))
+    (reference,) = _run(model, {"x": x, "mask": mask})
+    np.testing.assert_array_equal(result[:valid], reference)
+
+
+def test_compress_to_masked_where_leaves_flattening_compress_unchanged(tmp_path):
+    model = _compress_model(axis=None)
+    lowered = _apply_surgery_with_params(tmp_path, model, {"surgeon": "CompressToMaskedWhere"})
+    counts = _counts(lowered)
+    assert counts["Compress"] == 1
+    assert counts.get("Where", 0) == 0
+
+
+def _onehot_model() -> ir.Model:
+    # depth = max(index) + 1 is data dependent, like a pooling grid computed from positions.
+    indices = ir.Value(name="indices", type=ir.TensorType(ir.DataType.INT64), shape=ir.Shape(["n"]))
+    builder = ir.tape.Tape()
+    one = builder.op("Constant", [], {"value": ir.tensor(np.array(1, dtype=np.int64))})
+    depth = builder.op("Add", [builder.op("ReduceMax", [indices], {"keepdims": 0}), one])
+    depth.name = "depth"
+    depth.dtype = ir.DataType.INT64
+    values = builder.op("Constant", [], {"value": ir.tensor(np.array([0.0, 1.0], dtype=np.float32))})
+    output = builder.op("OneHot", [indices, depth, values], {"axis": -1})
+    output.name = "onehot"
+    output.dtype = ir.DataType.FLOAT
+    output.shape = ir.Shape(["n", "depth"])
+    graph = ir.Graph(inputs=[indices], outputs=[output], nodes=builder.nodes, opset_imports={"": 24}, name="onehot")
+    return ir.Model(graph, ir_version=10)
+
+
+def test_replace_value_with_constant_fixes_onehot_depth(tmp_path):
+    model = _onehot_model()
+    lowered = _apply_surgery_with_params(
+        tmp_path, model, {"surgeon": "ReplaceValueWithConstant", "value_name": "depth", "value": 8}
+    )
+
+    counts = _counts(lowered)
+    assert counts.get("ReduceMax", 0) == 0
+    assert counts.get("Add", 0) == 0
+    assert counts["OneHot"] == 1
+
+    indices = np.array([0, 2, 1, 2, 0], dtype=np.int64)
+    (result,) = _run(lowered, {"indices": indices})
+    (reference,) = _run(model, {"indices": indices})
+    assert result.shape == (5, 8)
+    np.testing.assert_array_equal(result[:, : reference.shape[1]], reference)
+    np.testing.assert_array_equal(result[:, reference.shape[1] :], 0)
+
+
+def test_replace_value_with_constant_rejects_unknown_or_output_value(tmp_path):
+    model = _onehot_model()
+    with pytest.raises(ValueError, match="No node output named"):
+        lowering_surgeries.ReplaceValueWithConstant("missing", 1).call_ir(model)
+    with pytest.raises(ValueError, match="graph output"):
+        lowering_surgeries.ReplaceValueWithConstant("onehot", 1).call_ir(model)

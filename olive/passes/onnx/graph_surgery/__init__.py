@@ -16,9 +16,11 @@ from olive.passes.onnx.graph_surgery.attention import (
 from olive.passes.onnx.graph_surgery.base import ProtoSurgeon, RewriteRuleSurgeon, Surgeon
 from olive.passes.onnx.graph_surgery.lowering import (
     ClipToMinMax,
+    CompressToMaskedWhere,
     DecomposeAttention,
     DecomposeOnnxRotaryEmbedding,
     Rank4RMSNormToRank3,
+    ReplaceValueWithConstant,
     StaticEmptyKV,
     TensorScatterToScatterND,
 )
@@ -33,6 +35,7 @@ __all__ = [
     "AttentionToGroupQueryAttention",
     "BlockDiagonalAttentionToPackedMHA",
     "ClipToMinMax",
+    "CompressToMaskedWhere",
     "DecomposeAttention",
     "DecomposeOnnxRotaryEmbedding",
     "FuseBiasGelu",
@@ -47,6 +50,7 @@ __all__ = [
     "ProtoSurgeon",
     "Rank4RMSNormToRank3",
     "RemoveUnusedGQACacheOutputs",
+    "ReplaceValueWithConstant",
     "RewriteRuleSurgeon",
     "SeparateGroupQueryAttentionRoPE",
     "StaticEmptyKV",
