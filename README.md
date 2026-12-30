@@ -134,7 +134,7 @@ Licensed under the [MIT](./LICENSE) License.
 
 ## Pipeline Status
 
-[![Build Status](https://dev.azure.com/aiinfra/PublicPackages/_apis/build/status%2FOlive%20CI?label=Olive-CI)](https://dev.azure.com/aiinfra/PublicPackages/_build/latest?definitionId=1240)
+[![Olive CPU CI](https://github.com/microsoft/Olive/actions/workflows/olive-cpu-ci.yml/badge.svg?branch=main)](https://github.com/microsoft/Olive/actions/workflows/olive-cpu-ci.yml)
 [![Build Status](https://dev.azure.com/aiinfra/PublicPackages/_apis/build/status%2FOlive-ORT-Nightly?label=Olive-ORT-Nightly)](https://dev.azure.com/aiinfra/PublicPackages/_build/latest?definitionId=1279)
 
 
