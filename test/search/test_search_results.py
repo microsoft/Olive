@@ -3,6 +3,8 @@
 # Licensed under the MIT License.
 # --------------------------------------------------------------------------
 
+import pytest
+
 from olive.evaluator.metric_result import MetricResult
 from olive.search.search_results import SearchResults
 
@@ -102,3 +104,22 @@ class TestSearchResults:
             (1, 7, ["model_id_3"]),
             (2, 0, ["model_id_1"]),
         ]
+
+    def test_sort_skips_search_point_when_pass_failed(self):
+        objective = {"higher_is_better": False, "priority": 1}
+        signal = MetricResult.model_validate({"latency-avg": {"value": 5.0, **objective}})
+        results = SearchResults({"latency-avg": {"goal": 10.0, **objective}})
+        results.record_feedback_signal(0, None, [])
+        results.record_feedback_signal(1, signal, ["model_id_1"])
+
+        assert results.sort(apply_goals=True)
+
+        assert results.get_next_best_result(-1) == (0, 1, ["model_id_1"])
+        assert results.get_next_best_result(0) == (None, None, None)
+
+    @pytest.mark.parametrize("goal", [None, 10.0])
+    def test_meets_goals_returns_false_when_pass_failed(self, goal):
+        results = SearchResults({"latency-avg": {"goal": goal, "higher_is_better": False, "priority": 1}})
+        results.record_feedback_signal(0, None, [])
+
+        assert not results.meets_goals(0)
