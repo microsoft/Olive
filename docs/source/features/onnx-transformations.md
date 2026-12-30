@@ -148,6 +148,8 @@ operator is not a portable standard-ONNX optimization.
 | `TensorScatterToScatterND` | Linear rank-3 static-cache writes with batch size 1 and known cache capacity to `ScatterND`; an omitted write index starts at zero. |
 | `DecomposeAttention` | Supported standard rank-3 `Attention` to scaled dot-product primitives, including GQA, cache outputs, and causal/nonpadding masks. |
 | `StaticEmptyKV` | Recognized dynamic empty-KV construction to a static empty tensor for graph-capture compatibility. |
+| `CompressToMaskedWhere` | Row-selecting `Compress` (with `axis`, 1-D condition) to `Where(condition, x, 0)`, so the output keeps the full input shape instead of a data-dependent length; matches `Compress` on the first rows when the condition is a prefix mask. |
+| `ReplaceValueWithConstant` | Every use of a named runtime-computed tensor (for example a `OneHot` depth derived from the input) to a constant, removing the computation that produced it, so downstream shapes become static. |
 | `FuseDenseMoEToQMoE` | Compatible `MatMulNBits` expert banks and routing to `com.microsoft::QMoE`. |
 | `FuseBlockQuantizedMoE` | Compatible native block-quantized expert banks; requires a runtime implementing that operator. |
 
@@ -157,6 +159,25 @@ In particular, `DecomposeAttention` leaves a fourth QK output, an explicit
 unchanged. It is not a general-purpose decomposition of every legal Attention
 configuration. Check the resulting graph for unsupported operators before
 deploying to a runtime without an Attention kernel.
+
+`CompressToMaskedWhere` and `ReplaceValueWithConstant` remove value-dependent
+shapes that `DynamicToFixedShape` cannot fix, for runtimes that need static
+shapes (for example QNN GPU context binaries). `CompressToMaskedWhere` zeros the
+unselected rows instead of dropping them; it equals the original `Compress` on
+the first `sum(condition)` rows only when the condition is a run of `True`
+followed by `False` (for example a padding mask), so downstream consumers must
+use the mask or tolerate the zero rows. `ReplaceValueWithConstant` fixes the
+value for one input configuration (for example one image resolution).
+
+```json
+{"surgeon": "CompressToMaskedWhere"}
+{"surgeon": "CompressToMaskedWhere", "node_names": ["node_Compress_123"]}
+{"surgeon": "ReplaceValueWithConstant", "value_name": "v_vision_encoder.pooler.Squeeze_1716", "value": 100}
+```
+
+`ReplaceValueWithConstant` takes an optional `dtype`; by default it uses the
+dtype of the replaced tensor (int64 when unknown). `value` may be a scalar or a
+nested list. The target must not be a graph output.
 
 `DecomposeOnnxRotaryEmbedding` is distinct from the existing
 [`DecomposeRotaryEmbedding`](#decomposerotaryembedding), which accepts the

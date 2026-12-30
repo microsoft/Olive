@@ -670,7 +670,9 @@ class CompressToMaskedWhere(Surgeon):
 
     def call_ir(self, model: ir.Model) -> ir.Model:
         nodes = _select_nodes(model.graph, "Compress", self.node_names)
-        if any(node.inputs[0] is None or node.inputs[0].shape is None or node.inputs[0].dtype is None for node in nodes):
+        if any(
+            node.inputs[0] is None or node.inputs[0].shape is None or node.inputs[0].dtype is None for node in nodes
+        ):
             # Converted models may lack value_info for intermediates; the rewrite needs rank and dtype.
             model = ShapeInferencePass()(model).model
             nodes = _select_nodes(model.graph, "Compress", self.node_names)
