@@ -3,6 +3,7 @@
 # Licensed under the MIT License.
 # --------------------------------------------------------------------------
 
+from olive.evaluator.metric import Metric
 from olive.evaluator.olive_evaluator import OliveEvaluatorConfig
 
 
@@ -71,3 +72,17 @@ class TestEvaluation:
         for metric in metrics:
             assert metric.user_config, "user_config should not be None anytime"
             assert metric.name in ["accuracy", "hf_accuracy", "latency", "test"]
+
+    def test_to_json_preserves_config_when_metric_is_custom(self):
+        metric = Metric(
+            name="custom_metric",
+            type="custom",
+            sub_types=[{"name": "avg", "priority": 1, "higher_is_better": False}],
+            user_config={"user_script": "user_script.py", "evaluate_func": "evaluate"},
+        )
+
+        metric_json = metric.to_json()
+
+        assert metric_json["backend"] is None
+        assert metric_json["user_config"]["evaluate_func"] == "evaluate"
+        assert Metric.model_validate(metric_json).to_json() == metric_json
