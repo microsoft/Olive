@@ -1049,7 +1049,9 @@ def test_simplifiedlayernorm_to_rmsnorm_float16_untyped_input(tmp_path):
     )
     output_model = p.run(ONNXModelHandler(model_path=str(tmp_path / "input_model.onnx")), str(tmp_path / "output"))
 
-    expected = InferenceSession(str(tmp_path / "input_model.onnx"), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    expected = InferenceSession(str(tmp_path / "input_model.onnx"), providers=["CPUExecutionProvider"]).run(
+        None, {"x": x}
+    )[0]
     actual = InferenceSession(output_model.model_path, providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
     assert actual.dtype == np.float16
     np.testing.assert_allclose(actual.astype(np.float32), expected.astype(np.float32), rtol=1e-2, atol=1e-2)

@@ -1038,7 +1038,11 @@ class SimplifiedLayerNormToRMSNorm(Surgeon):
             # The new constants must match the computation dtype. Intermediate inputs often carry no
             # type information, so fall back to the (initializer) weight and output before float32.
             known_dtype = next(
-                (value.dtype for value in (inputs[0], gamma, ln_output) if value is not None and value.dtype is not None),
+                (
+                    value.dtype
+                    for value in (inputs[0], gamma, ln_output)
+                    if value is not None and value.dtype is not None
+                ),
                 None,
             )
             ln_np_dtype = known_dtype.numpy() if known_dtype is not None else np.float32
