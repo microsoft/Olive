@@ -112,7 +112,7 @@ class SubMetric(ConfigBase):
 
     @field_serializer("metric_config")
     def serialize_metric_config(self, metric_config):
-        return metric_config.model_dump()
+        return metric_config.model_dump() if metric_config is not None else None
 
 
 class Metric(NestedConfig):
@@ -263,7 +263,11 @@ class Metric(NestedConfig):
 
     @field_serializer("backend")
     def serialize_backend(self, backend):
-        return backend if isinstance(backend, str) else backend.model_dump()
+        return backend if backend is None or isinstance(backend, str) else backend.model_dump()
+
+    @field_serializer("user_config")
+    def serialize_user_config(self, user_config):
+        return user_config.model_dump() if user_config is not None else None
 
 
 def get_latency_config_from_metric(metric: Metric):
