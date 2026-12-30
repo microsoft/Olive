@@ -399,9 +399,12 @@ def test_static_llm_qnn_gpu_prefill_decode_without_input_ids(tmp_path, input_nam
 
 def test_static_llm_qnn_gpu_requires_token_or_embedding_input(tmp_path):
     x = helper.make_tensor_value_info("x", TensorProto.FLOAT, ["batch_size", "sequence_length", 8])
-    graph = helper.make_graph([helper.make_node("Identity", ["x"], ["y"])], "no_token_input", [x], [
-        helper.make_tensor_value_info("y", TensorProto.FLOAT, ["batch_size", "sequence_length", 8])
-    ])
+    graph = helper.make_graph(
+        [helper.make_node("Identity", ["x"], ["y"])],
+        "no_token_input",
+        [x],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, ["batch_size", "sequence_length", 8])],
+    )
     model_path = tmp_path / "model.onnx"
     onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)]), model_path)
     p = _qnn_gpu_static_llm(context_length=16, prefill_decode_models=False)
