@@ -334,3 +334,80 @@ class TestStaticLlmQnnGpu:
         assert pipeline_config["model"]["inherit_session_options"]
         assert genai_config["model"]["context_length"] == 4096
         assert genai_config["search"]["max_length"] == 4096
+
+
+def _make_embeds_only_model(tmp_path, input_name):
+    """Decoder-like model whose only token input is a rank-3 embedding tensor (no input_ids)."""
+    hidden = helper.make_tensor_value_info(input_name, TensorProto.FLOAT, ["batch_size", "sequence_length", 8])
+    logits = helper.make_tensor_value_info("logits", TensorProto.FLOAT, ["batch_size", "sequence_length", 16])
+    weight = helper.make_tensor("lm_head.weight", TensorProto.FLOAT, [8, 16], [0.01] * 128)
+    graph = helper.make_graph(
+        [helper.make_node("MatMul", [input_name, "lm_head.weight"], ["logits"])],
+        "embeds_only_decoder",
+        [hidden],
+        [logits],
+        [weight],
+    )
+    model_path = tmp_path / "model.onnx"
+    onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)]), model_path)
+    return ONNXModelHandler(model_path=str(model_path))
+
+
+def _qnn_gpu_static_llm(**config):
+    accelerator_spec = AcceleratorSpec(
+        accelerator_type=Device.GPU,
+        execution_provider=ExecutionProvider.QNNExecutionProvider,
+    )
+    return create_pass_from_dict(
+        StaticLLM, {"batch_size": 1, **config}, disable_search=True, accelerator_spec=accelerator_spec
+    )
+
+
+def _input_shape(model_handler, name):
+    model_proto = onnx.load(model_handler.model_path, load_external_data=False)
+    value_info = next(value for value in model_proto.graph.input if value.name == name)
+    return [dim.dim_param or dim.dim_value for dim in value_info.type.tensor_type.shape.dim]
+
+
+@pytest.mark.parametrize("input_name", ["inputs_embeds", "hidden_states"])
+def test_static_llm_qnn_gpu_single_model_without_input_ids(tmp_path, input_name):
+    model = _make_embeds_only_model(tmp_path, input_name)
+    p = _qnn_gpu_static_llm(context_length=16, prefill_decode_models=False)
+
+    output_model = p.run(model, tmp_path / "output_model")
+
+    assert isinstance(output_model, ONNXModelHandler)
+    _assert_static_io_shapes(output_model)
+    assert _input_shape(output_model, input_name) == [1, 16, 8]
+
+
+@pytest.mark.parametrize("input_name", ["inputs_embeds", "hidden_states"])
+def test_static_llm_qnn_gpu_prefill_decode_without_input_ids(tmp_path, input_name):
+    model = _make_embeds_only_model(tmp_path, input_name)
+    p = _qnn_gpu_static_llm(context_length=16, prefill_decode_models=True)
+
+    output_model = p.run(model, tmp_path / "output_model")
+
+    assert isinstance(output_model, CompositeModelHandler)
+    components = dict(output_model.get_model_components())
+    assert set(components) == {"prefill", "decode"}
+    for component in components.values():
+        _assert_static_io_shapes(component)
+    assert _input_shape(components["prefill"], input_name) == [1, 16, 8]
+    assert _input_shape(components["decode"], input_name) == [1, 1, 8]
+
+
+def test_static_llm_qnn_gpu_requires_token_or_embedding_input(tmp_path):
+    x = helper.make_tensor_value_info("x", TensorProto.FLOAT, ["batch_size", "sequence_length", 8])
+    graph = helper.make_graph(
+        [helper.make_node("Identity", ["x"], ["y"])],
+        "no_token_input",
+        [x],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, ["batch_size", "sequence_length", 8])],
+    )
+    model_path = tmp_path / "model.onnx"
+    onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)]), model_path)
+    p = _qnn_gpu_static_llm(context_length=16, prefill_decode_models=False)
+
+    with pytest.raises(ValueError, match="input_ids, inputs_embeds, or hidden_states"):
+        p.run(ONNXModelHandler(model_path=str(model_path)), tmp_path / "output_model")

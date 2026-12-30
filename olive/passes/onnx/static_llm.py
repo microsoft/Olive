@@ -280,7 +280,13 @@ class StaticLLM(Pass):
             raise RuntimeError(f"Failed to load ONNX model: {e}") from e
 
         # --- Step 2: Fix symbolic dimensions ---
-        batch_size, sequence_length = _proto_io_shape(base_model_proto, "input_ids")
+        input_names = {value.name for value in base_model_proto.graph.input}
+        shape_source = next(
+            (name for name in ("input_ids", "inputs_embeds", "hidden_states") if name in input_names), None
+        )
+        if shape_source is None:
+            raise ValueError("StaticLLM requires input_ids, inputs_embeds, or hidden_states to determine input length.")
+        batch_size, sequence_length = _proto_io_shape(base_model_proto, shape_source)[:2]
         if not (isinstance(batch_size, str) and isinstance(sequence_length, str)):
             raise ValueError("Input dimensions must be symbolic before static shape fixing.")
 
