@@ -34,7 +34,8 @@ class SearchResults:
     def record_feedback_signal(self, search_point_index: int, result: "MetricResult", model_ids: list[str]):
         """Record the evaluation result of a search point."""
         self._results += [None] * ((search_point_index + 1) - len(self._results))
-        self._results[search_point_index] = (result, model_ids)
+        # A failed or pruned search point has no result. Leave its entry empty so that it is never ranked or selected.
+        self._results[search_point_index] = (result, model_ids) if result is not None else None
 
     def meets_goals(self, search_point_index: int) -> bool:
         """Check if the result satisfies the constraints."""
