@@ -2056,6 +2056,55 @@ def test_qdq_to_clip(tmp_path):
     assert "DequantizeLinear" not in dag.get_node_op_types()
 
 
+@pytest.mark.parametrize(
+    ("second_weight", "second_scale"),
+    [("weight_1", "scale_0"), ("weight_0", "scale_1")],
+    ids=["shared_scale_and_zero_point", "shared_weight"],
+)
+def test_remove_deqlin_preserves_output_when_initializers_are_shared(tmp_path, second_weight, second_scale):
+    # setup
+    initializers = {
+        "weight_0": np.array([[1, 2], [3, 4]], dtype=np.uint8),
+        "weight_1": np.array([[5, 6], [7, 8]], dtype=np.uint8),
+        "scale_0": np.array(0.5, dtype=np.float32),
+        "scale_1": np.array(0.25, dtype=np.float32),
+        "zero_point": np.array(1, dtype=np.uint8),
+    }
+    used_names = {"weight_0", "scale_0", "zero_point", second_weight, second_scale}
+    nodes = [
+        helper.make_node("DequantizeLinear", ["weight_0", "scale_0", "zero_point"], ["dequantized_0"]),
+        helper.make_node("MatMul", ["input", "dequantized_0"], ["hidden"]),
+        helper.make_node("DequantizeLinear", [second_weight, second_scale, "zero_point"], ["dequantized_1"]),
+        helper.make_node("MatMul", ["hidden", "dequantized_1"], ["output"]),
+    ]
+    graph = helper.make_graph(
+        nodes=nodes,
+        name="TestGraph",
+        inputs=[helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 2])],
+        outputs=[helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 2])],
+        initializer=[numpy_helper.from_array(v, name=k) for k, v in initializers.items() if k in used_names],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+    model.ir_version = 10
+    onnx.checker.check_model(model)
+    model_path = tmp_path / "model.onnx"
+    onnx.save(model, model_path)
+    input_data = {"input": np.array([[1, 2]], dtype=np.float32)}
+    expected_output = InferenceSession(str(model_path), providers=["CPUExecutionProvider"]).run(None, input_data)[0]
+
+    p = create_pass_from_dict(GraphSurgeries, {"surgeries": [{"surgeon": "RemoveDeqLin"}]}, disable_search=True)
+
+    # execute
+    output_model = p.run(ONNXModelHandler(model_path=str(model_path)), str(tmp_path / "onnx"))
+
+    # assert
+    output_graph = output_model.load_model().graph
+    assert [node.op_type for node in output_graph.node] == ["MatMul", "MatMul"]
+    assert {init.name for init in output_graph.initializer}.isdisjoint(initializers)
+    output = InferenceSession(str(output_model.model_path), providers=["CPUExecutionProvider"]).run(None, input_data)[0]
+    np.testing.assert_allclose(output, expected_output)
+
+
 def test_remove_deqlin(tmp_path):
     # setup - RemoveDeqLin expects the DequantizeLinear output to feed into a Transpose
     input_tensor = helper.make_tensor_value_info("input", TensorProto.UINT8, [1, 3, 224, 224])
