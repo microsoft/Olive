@@ -303,7 +303,9 @@ def json_to_search_parameter(json: dict[str, Any]) -> SearchParameter:
         support = flatten_dict(json["support"], stop_condition=stop_condition)
         for key, value in support.items():
             support[key] = json_to_search_parameter(value)
-        conditional = Conditional(json["parents"], support, json_to_search_parameter(json["default"]))
+        # JSON has no tuples, so parents is a list when the parameter is loaded from JSON text
+        parents = tuple(json["parents"]) if isinstance(json["parents"], list) else json["parents"]
+        conditional = Conditional(parents, support, json_to_search_parameter(json["default"]))
         if search_parameter_type == "ConditionalDefault":
             return ConditionalDefault.conditional_to_conditional_default(conditional)
         return conditional
