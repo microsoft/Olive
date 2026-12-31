@@ -537,28 +537,15 @@ class Engine:
         if goals:
             logger.debug("Resolving goals: %s", goals)
 
+        # only goals relative to the input model need a baseline, thresholds are absolute
         baseline = None
-        for goal in goals.values():
-            _evaluated = False
-            for sub_goal in goal.values():
-                if not sub_goal:
-                    break
-                if sub_goal.type != "threshold":
-                    assert self.evaluator_config is not None, "Default evaluator must be provided to resolve goals"
-                    logger.debug("Computing baseline for metrics ...")
-                    baseline = self._evaluate_model(
-                        input_model_config, input_model_id, self.evaluator_config, accelerator_spec
-                    )
-                    _evaluated = True
-                    break
-            if _evaluated:
-                break
-        if not baseline:
-            logger.debug("No baseline got as no goal is provided the the goal is threshold")
-            return {}
-
-        if baseline:
+        if any(goal and goal.type != "threshold" for sub_goals in goals.values() for goal in sub_goals.values()):
+            assert self.evaluator_config is not None, "Default evaluator must be provided to resolve goals"
+            logger.debug("Computing baseline for metrics ...")
+            baseline = self._evaluate_model(input_model_config, input_model_id, self.evaluator_config, accelerator_spec)
             logger.debug("Baseline: %s", baseline)
+        else:
+            logger.debug("No baseline needed as no goal is provided or all goals are thresholds")
 
         # resolve goals to thresholds
         resolved_goals = {}
@@ -566,12 +553,12 @@ class Engine:
             for sub_type_name, goal in sub_type_goals.items():
                 # TODO(trajep): make the logic cleaner
                 resolved_goal_value = None
-                if goal is not None:
+                if goal is not None and goal.type == "threshold":
+                    resolved_goal_value = goal.value
+                elif goal is not None:
                     baseline_sub_type = baseline.get_value(metric_name, sub_type_name)
                     multiplier = multipliers[metric_name][sub_type_name]
-                    if goal.type == "threshold":
-                        resolved_goal_value = goal.value
-                    elif goal.type == "max-degradation":
+                    if goal.type == "max-degradation":
                         resolved_goal_value = baseline_sub_type - multiplier * goal.value
                     elif goal.type == "min-improvement":
                         resolved_goal_value = baseline_sub_type + multiplier * goal.value

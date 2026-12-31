@@ -13,7 +13,7 @@ import pytest
 from olive.data.config import DataComponentConfig, DataConfig
 from olive.engine import Engine
 from olive.engine.config import RunPassConfig
-from olive.evaluator.metric import AccuracySubType
+from olive.evaluator.metric import AccuracySubType, Metric
 from olive.evaluator.metric_result import MetricResult, joint_metric_key
 from olive.evaluator.olive_evaluator import OliveEvaluatorConfig
 from olive.hardware import DEFAULT_CPU_ACCELERATOR
@@ -326,7 +326,8 @@ class TestEngine:
     def test_run_output_model(self, search_strategy, tmp_path):
         # setup
         model_config = get_pytorch_model_config()
-        metric = get_accuracy_metric(AccuracySubType.ACCURACY_SCORE)
+        # the model is not trained, so use a goal that it always meets
+        metric = get_accuracy_metric(AccuracySubType.ACCURACY_SCORE, goal_value=0)
         evaluator_config = OliveEvaluatorConfig(metrics=[metric])
         options = {
             "cache_config": {
@@ -702,3 +703,39 @@ class TestEngine:
                     evaluate_input_model=False,
                 )
                 assert not workflow_output.has_output_model(), "Expect no output model when quantization fails"
+
+    @staticmethod
+    def _get_custom_metric(name, *goals):
+        return Metric(
+            name=name,
+            type="custom",
+            sub_types=[
+                {"name": f"sub_{i}", "priority": i + 1, "higher_is_better": False, "goal": goal}
+                for i, goal in enumerate(goals)
+            ],
+        )
+
+    def test_resolve_goals_returns_threshold_without_baseline_when_all_goals_are_thresholds(self, tmp_path):
+        engine = Engine(cache_config={"cache_dir": tmp_path})
+        metric = self._get_custom_metric("size", {"type": "threshold", "value": 50}, None)
+
+        with patch.object(engine, "_evaluate_model") as mock_evaluate_model:
+            goals = engine.resolve_goals(MagicMock(), "model_id", [metric], DEFAULT_CPU_ACCELERATOR)
+
+        assert goals == {"size-sub_0": 50, "size-sub_1": None}
+        mock_evaluate_model.assert_not_called()
+
+    def test_resolve_goals_uses_baseline_when_first_sub_type_has_no_goal(self, tmp_path):
+        metric = self._get_custom_metric("size", None, {"type": "max-degradation", "value": 5})
+        engine = Engine(cache_config={"cache_dir": tmp_path}, evaluator=OliveEvaluatorConfig(metrics=[metric]))
+        baseline = MetricResult.model_validate(
+            {
+                "size-sub_0": {"value": 1, "priority": 1, "higher_is_better": False},
+                "size-sub_1": {"value": 100, "priority": 2, "higher_is_better": False},
+            }
+        )
+
+        with patch.object(engine, "_evaluate_model", return_value=baseline):
+            goals = engine.resolve_goals(MagicMock(), "model_id", [metric], DEFAULT_CPU_ACCELERATOR)
+
+        assert goals == {"size-sub_0": None, "size-sub_1": 105}
