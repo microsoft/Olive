@@ -37,7 +37,8 @@ def test_generate_zipfile_artifacts(mock_sys_getsizeof, save_as_external_data, m
     # setup
     # onnx will save with external data when tensor size is greater than 1024(default threshold)
     mock_sys_getsizeof.return_value = mocked_size_value
-    metric = get_accuracy_metric(AccuracySubType.ACCURACY_SCORE)
+    # the model is not trained, so use a goal that it always meets
+    metric = get_accuracy_metric(AccuracySubType.ACCURACY_SCORE, goal_value=0)
     evaluator_config = OliveEvaluatorConfig(metrics=[metric])
     options = {
         "cache_config": {
