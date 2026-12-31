@@ -398,6 +398,17 @@ def transform_remove_qdq(model, keep_clip_after_inputs=False):
     logger.info("Removed %d QuantizeLinear and DequantizeLinear pairs", cnt)
 
 
+def _get_used_names(graph):
+    """Return the names of all values used in the graph, including its subgraphs."""
+    used_names = {output.name for output in graph.output}
+    for node in graph.node:
+        used_names.update(node.input)
+        for attr in node.attribute:
+            for subgraph in [attr.g, *attr.graphs]:
+                used_names |= _get_used_names(subgraph)
+    return used_names
+
+
 def transform_remove_deqlin(model):
     def dequantize_initializer(deq_initializers, node_input, graph):
         x = None
@@ -419,28 +430,28 @@ def transform_remove_deqlin(model):
     cnt = 0
     graph = model.graph
     initializer_names = {init.name for init in graph.initializer}
-    deqlin_output_initializer_mapping = {}
+    dequantized_initializers = []
+    quantized_names = set()
     nodes_to_remove = []
     for node in graph.node:
         if node.op_type == "DequantizeLinear" and len(node.input) > 0 and node.input[0] in initializer_names:
             deq_initializers = [init for init in graph.initializer if init.name in node.input]
             dequantized_arr = dequantize_initializer(deq_initializers, node.input, graph).astype(np.float32)
-            dequantized_init = numpy_helper.from_array(dequantized_arr, name=node.input[0])
-            # remove all initializers in deq_initializers
-            for init in deq_initializers:
-                graph.initializer.remove(init)
-            graph.initializer.append(dequantized_init)
-            deqlin_output_initializer_mapping[node.output[0]] = node.input[0]
+            # The initializer takes the name of the node output, so the consumers don't need to be updated
+            dequantized_initializers.append(numpy_helper.from_array(dequantized_arr, name=node.output[0]))
+            quantized_names.update(init.name for init in deq_initializers)
             nodes_to_remove.append(node)
-        # Replace the node input after DequantizeLinear with initializer
-        for i, node_input in enumerate(node.input):
-            if node_input in deqlin_output_initializer_mapping:
-                node.input[i] = deqlin_output_initializer_mapping[node_input]
 
     # Remove the nodes
     for node in nodes_to_remove:
         graph.node.remove(node)
         cnt += 1
+
+    # Initializers can be shared, so only remove the ones that nothing uses anymore
+    unused_names = quantized_names - _get_used_names(graph)
+    for init in [init for init in graph.initializer if init.name in unused_names]:
+        graph.initializer.remove(init)
+    graph.initializer.extend(dequantized_initializers)
     logger.info("Removed %d DequantizeLinear nodes", cnt)
 
 
